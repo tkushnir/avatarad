@@ -19,29 +19,31 @@ var (
 )
 
 func prepareCerts() {
+	if !cfg.LdapSSL && !cfg.LdapTLS {
+		return
+	}
+
 	var err error
 
-	if cfg.LdapSSL || cfg.LdapTLS {
-		rootCA, err = x509.SystemCertPool()
+	rootCA, err = x509.SystemCertPool()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Unable to load system CA pool: %v\n", err)
+		rootCA = x509.NewCertPool()
+	}
+
+	if len(cfg.CAcrtFile) != 0 {
+		caCert, err := os.ReadFile(cfg.CAcrtFile)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Unable to load system CA pool: %v\n", err)
-			rootCA = x509.NewCertPool()
+			fmt.Fprintf(os.Stderr, "Unable to read CA certificate: %v\n", err)
+		} else if ok := rootCA.AppendCertsFromPEM(caCert); !ok {
+			fmt.Fprintf(os.Stderr, "Unable to add CA certificate\n")
 		}
+	}
 
-		if len(cfg.CAcrtFile) != 0 {
-			caCert, err := os.ReadFile(cfg.CAcrtFile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Unable to read CA certificate: %v\n", err)
-			} else if ok := rootCA.AppendCertsFromPEM(caCert); !ok {
-				fmt.Fprintf(os.Stderr, "Unable to add CA certificate\n")
-			}
-		}
-
-		tlsConfig = tls.Config{
-			InsecureSkipVerify: !cfg.LdapVerifyCert, // #nosec G402
-			ServerName:         cfg.LdapServerFQDN,
-			RootCAs:            rootCA,
-		}
+	tlsConfig = tls.Config{
+		InsecureSkipVerify: !cfg.LdapVerifyCert, // #nosec G402
+		ServerName:         cfg.LdapServerFQDN,
+		RootCAs:            rootCA,
 	}
 }
 

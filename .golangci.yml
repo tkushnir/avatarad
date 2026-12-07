@@ -17,7 +17,7 @@ linters:
   - decorder
   #- depguard
   - dogsled
-  #- dupl
+  - dupl
   - dupword
   - durationcheck
   - embeddedstructfieldcheck
@@ -72,12 +72,12 @@ linters:
   - modernize
   - musttag
   - nakedret
-  #- nestif
+  - nestif
   - nilerr
   - nilnesserr
   - nilnil
   - nlreturn
-  #- noctx
+  - noctx
   #- noinlineerr
   - nolintlint
   - nonamedreturns
@@ -107,7 +107,7 @@ linters:
   - unparam
   - unqueryvet
   - unused
-  #- usestdlibvars
+  - usestdlibvars
   - usetesting
   #- varnamelen
   - wastedassign
@@ -115,6 +115,11 @@ linters:
   #- wrapcheck
   #- wsl_v5
   - zerologlint
+  exclusions:
+    rules:
+      - linters:
+          - dupl
+        path: _test\.go
 
 formatters:
   enable:

@@ -237,52 +237,73 @@ func sanitizeHexHash(h string) (string, bool) {
 	return string(buf), true
 }
 
-func getAvatar(h string) avatar {
-	var (
-		body []byte
-		av   avatar
-	)
+func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout*time.Second)
+	defer cancel()
+
+	url := cfg.GravatarURL + "/" + cleanHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, false
+	}
+
+	client := &http.Client{Timeout: defaultTimeout * time.Second}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+
+	body, readErr := io.ReadAll(res.Body)
+	closeErr := res.Body.Close()
+	if res.StatusCode != http.StatusOK || readErr != nil || closeErr != nil {
+		return nil, false
+	}
+
+	return body, true
+}
+
+func getAvatar(ctx context.Context, h string) avatar {
+	av := hsGet(h)
+	if len(av.Image) > 0 && time.Since(av.LastUpdate) <= maxTime {
+		fmt.Fprintln(os.Stderr, h+" → cached")
+
+		return av
+	}
+
+	pruneHash()
+	fillHash()
 
 	av = hsGet(h)
-	if len(av.Image) == 0 || time.Since(av.LastUpdate) > maxTime {
-		pruneHash()
-		fillHash()
-		av = hsGet(h)
-		if len(av.Image) > 0 {
-			fmt.Fprintln(os.Stderr, h+" → cached")
+	if len(av.Image) > 0 {
+		fmt.Fprintln(os.Stderr, h+" → cached")
 
-			return av
-		}
-		fmt.Fprintln(os.Stderr, h+" × LDAP")
-		if cleanHash, ok := sanitizeHexHash(h); cfg.GravatarEnabled && ok {
-			res, err := http.Get(cfg.GravatarURL + "/" + cleanHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound))
-			if err == nil && res.StatusCode == http.StatusOK {
-				body, err = io.ReadAll(res.Body)
-				cerr := res.Body.Close()
-				if err == nil && cerr == nil {
-					hsWrite(h, avatar{
-						Image:      body,
-						LastUpdate: time.Now(),
-					})
-					fmt.Fprintln(os.Stderr, h+" → Gravatar")
-
-					return hsGet(h)
-				}
-			}
-			fmt.Fprintln(os.Stderr, h+" × Gravatar")
-		}
-		fmt.Fprintln(os.Stderr, h+" → default")
-
-		hsWrite(h, avatar{
-			Image:      defaultAvatar,
-			LastUpdate: time.Now(),
-		})
-
-		return hsGet(h)
+		return av
 	}
-	fmt.Fprintln(os.Stderr, h+" → cached")
 
-	return av
+	fmt.Fprintln(os.Stderr, h+" × LDAP")
+	if cfg.GravatarEnabled {
+		if cleanHash, ok := sanitizeHexHash(h); ok {
+			if body, fetched := fetchGravatar(ctx, cleanHash); fetched {
+				hsWrite(h, avatar{
+					Image:      body,
+					LastUpdate: time.Now(),
+				})
+				fmt.Fprintln(os.Stderr, h+" → Gravatar")
+
+				return hsGet(h)
+			}
+		}
+
+		fmt.Fprintln(os.Stderr, h+" × Gravatar")
+	}
+
+	fmt.Fprintln(os.Stderr, h+" → default")
+	hsWrite(h, avatar{
+		Image:      defaultAvatar,
+		LastUpdate: time.Now(),
+	})
+
+	return hsGet(h)
 }
 
 func encodeAvatar(img image.Image, format string) ([]byte, error) {
@@ -331,7 +352,7 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	)
 
 	hash, _, _ := strings.Cut(strings.Split(r.URL.Path, "/")[2], ".")
-	avatar = getAvatar(hash)
+	avatar = getAvatar(r.Context(), hash)
 
 	buf := bytes.NewBuffer(avatar.Image)
 	img, imgFormat, err := image.Decode(buf)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,7 +58,7 @@ func TestMain(m *testing.M) {
 
 func TestHandleHealthz(t *testing.T) {
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/healthz", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
 
 	healthzHandler(w, r)
 
@@ -82,7 +83,7 @@ func TestHandleHealthzError(_ *testing.T) {
 
 func TestHandleVersion(t *testing.T) {
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/version", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/version", nil)
 	v := Version{}
 
 	versionHandler(w, r)
@@ -126,7 +127,8 @@ func TestHandleAvatar(t *testing.T) {
 	fillHash()
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/00000000000000000000000000000000", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/00000000000000000000000000000000", nil)
 
 	avatarHandler(w, r)
 
@@ -157,7 +159,8 @@ func TestHandleAvatarEve(t *testing.T) {
 	fillHash()
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/38ff3520bdcc16a3bbe247f78a8e1610", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/38ff3520bdcc16a3bbe247f78a8e1610", nil)
 
 	avatarHandler(w, r)
 
@@ -187,7 +190,8 @@ func TestHandleAvatarEveUpdate(t *testing.T) {
 	hs = make(map[string]avatar)
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/38ff3520bdcc16a3bbe247f78a8e1610", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/38ff3520bdcc16a3bbe247f78a8e1610", nil)
 
 	avatarHandler(w, r)
 
@@ -224,7 +228,7 @@ func TestHandleAvatarEveInvalidate(t *testing.T) {
 	hsWrite(m, av)
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/"+m, nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+m, nil)
 
 	avatarHandler(w, r)
 
@@ -269,7 +273,7 @@ func TestHandleAvatarGitea(t *testing.T) {
 	fillHash()
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/"+m, nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+m, nil)
 
 	avatarHandler(w, r)
 
@@ -307,7 +311,8 @@ func TestHandleAvatarGiteaNotFound(t *testing.T) {
 	fillHash()
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/b3ba9ac9a9461847e97fa0c39b4ba531", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/b3ba9ac9a9461847e97fa0c39b4ba531", nil)
 
 	avatarHandler(w, r)
 
@@ -327,7 +332,8 @@ func TestHandleAvatarGiteaNotFound(t *testing.T) {
 
 func TestHandleAvatarSz(t *testing.T) {
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/00000000000000000000000000000000?s=290", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/00000000000000000000000000000000?s=290", nil)
 
 	avatarHandler(w, r)
 
@@ -347,7 +353,8 @@ func TestHandleAvatarSz(t *testing.T) {
 
 func TestHandleAvatarSize(t *testing.T) {
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/avatar/00000000000000000000000000000000?size=290", nil)
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/00000000000000000000000000000000?size=290", nil)
 
 	avatarHandler(w, r)
 
@@ -384,6 +391,33 @@ func TestSanitizeHexHash(t *testing.T) {
 	if _, ok = sanitizeHexHash("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"); ok {
 		t.Errorf("Expected non-hex hash to be rejected")
 	}
+}
+
+func TestFetchGravatarInvalidURL(t *testing.T) {
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_URL", "://invalid")
+
+	_ = env.Parse(&cfg)
+
+	if _, ok := fetchGravatar(context.Background(), "b3ba9ac9a9461847e97fa0c39b4ba531"); ok {
+		t.Errorf("Expected invalid Gravatar URL to fail")
+	}
+}
+
+func TestPrepareCertsNoSSL(t *testing.T) {
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("LDAP_SSL", "false")
+	t.Setenv("LDAP_TLS", "false")
+
+	_ = env.Parse(&cfg)
+
+	prepareCerts()
 }
 
 func TestPanicIf(t *testing.T) {
@@ -433,7 +467,8 @@ func TestRunService(t *testing.T) {
 }
 
 func TestMainBindError(t *testing.T) {
-	l, err := net.Listen("tcp", serverPort)
+	var lc net.ListenConfig
+	l, err := lc.Listen(context.Background(), "tcp", serverPort)
 	if err != nil {
 		t.Errorf("%v", err)
 
@@ -481,7 +516,8 @@ func TestCACertDevNull(t *testing.T) {
 }
 
 func TestMainNoSSL(t *testing.T) {
-	l, err := net.Listen("tcp", serverPort)
+	var lc net.ListenConfig
+	l, err := lc.Listen(context.Background(), "tcp", serverPort)
 	if err != nil {
 		t.Errorf("%v", err)
 
@@ -505,7 +541,8 @@ func TestMainNoSSL(t *testing.T) {
 }
 
 func TestMainUseTLS(t *testing.T) {
-	l, err := net.Listen("tcp", serverPort)
+	var lc net.ListenConfig
+	l, err := lc.Listen(context.Background(), "tcp", serverPort)
 	if err != nil {
 		t.Errorf("%v", err)
 
