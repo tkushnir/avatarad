@@ -33,6 +33,7 @@ type Conf struct {
 const (
 	ldapPort = "389"
 	strJpeg  = "jpeg"
+	strPng   = "png"
 )
 
 var (
@@ -287,6 +288,64 @@ func TestHandleAvatarGitea(t *testing.T) {
 	}
 
 	if got, want := imgType, strJpeg; got != want {
+		t.Errorf("Want image type '%s', got '%s'", want, got)
+	}
+}
+
+func TestHandleAvatarGiteaPNG(t *testing.T) {
+	const (
+		m       = "b3ba9ac9a9461847e97fa0c39b4ba531"
+		pngSize = 1
+		pngMime = "image/png"
+	)
+
+	pngAvatar, err := encodeAvatar(image.NewRGBA(image.Rect(0, 0, pngSize, pngSize)), strPng)
+	if err != nil {
+		t.Fatalf("%v while encoding test PNG", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+m {
+			w.Header().Set(contentType, pngMime)
+			_, _ = w.Write(pngAvatar)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+
+	_ = env.Parse(&cfg)
+
+	hs = make(map[string]avatar)
+	fillHash()
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+m, nil)
+
+	avatarHandler(w, r)
+
+	if got, want := w.Code, http.StatusOK; want != got {
+		t.Errorf("Want response code %d, got %d", want, got)
+	}
+
+	if got, want := w.Header().Get(contentType), pngMime; got != want {
+		t.Errorf("Want Content-Type '%s', got '%s'", want, got)
+	}
+
+	_, imgType, err := image.Decode(w.Body)
+	if err != nil {
+		t.Errorf("%v while decoding response body", err)
+	}
+
+	if got, want := imgType, strPng; got != want {
 		t.Errorf("Want image type '%s', got '%s'", want, got)
 	}
 }
