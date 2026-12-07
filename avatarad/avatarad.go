@@ -19,10 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caarlos0/env/v11"
 	"golang.org/x/image/draw"
+	"golang.org/x/sync/singleflight"
 )
 
 type config struct {
@@ -40,11 +42,15 @@ type config struct {
 	LdapEmailAttr   string `env:"LDAP_EMAIL_ATTRIBUTE"        envDefault:"mail"`
 	GravatarEnabled bool   `env:"GRAVATAR_ENABLED"            envDefault:"false"`
 	GravatarURL     string `env:"GRAVATAR_URL"                envDefault:"https://secure.gravatar.com/avatar"`
+	Debug           bool   `env:"DEBUG"                       envDefault:"false"`
 }
 
 type service struct {
 	httpServer *http.Server
 	Running    chan struct{}
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
 }
 
 type avatar struct {
@@ -53,15 +59,24 @@ type avatar struct {
 }
 
 const (
+	avatarCacheControl  = "public, max-age=1800"
 	contentType         = "Content-Type"
 	defaultAvatarSize   = 80
+	defaultIdleTimeout  = 60
 	defaultJpegQuality  = 90
+	defaultReadTimeout  = 5
 	defaultTimeout      = 3
+	defaultWriteTimeout = 10
 	frameOptionsHeader  = "X-Frame-Options"
 	frameOptionsValue   = "DENY"
+	idleConnTimeoutSec  = 90
 	maxAvatarSize       = 2048
+	maxIdleConns        = 128
+	maxIdleConnsPerHost = 32
 	md5HexLen           = 32
 	minAvatarSize       = 1
+	minRefreshMs        = 50
+	refreshDivisor      = 2
 	serverPort          = ":8080"
 	sha256HexLen        = 64
 	xssProtectionHeader = "X-XSS-Protection"
@@ -72,12 +87,25 @@ var (
 	cfg config
 	//go:embed media/default.jpg
 	defaultAvatar []byte
-	hs            map[string]avatar
-	lock          = sync.RWMutex{}
+	ldapCache     atomic.Pointer[ldapSnapshot]
+	extCache      = newShardedCache(defaultCacheMaxEntries, defaultCacheMaxBytes, defaultMaxItemBytes)
+	renderCache   = newShardedCache(defaultCacheMaxEntries, defaultCacheMaxBytes, defaultMaxItemBytes)
+	sfLDAP        singleflight.Group
+	sfFetch       singleflight.Group
+	sfRender      singleflight.Group
 	maxTime       time.Duration
 	pkgVersion    string
 	epoch         = time.Unix(0, 0).Format(time.RFC1123)
 )
+
+var gravatarClient = &http.Client{
+	Timeout: defaultTimeout * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        maxIdleConns,
+		MaxIdleConnsPerHost: maxIdleConnsPerHost,
+		IdleConnTimeout:     idleConnTimeoutSec * time.Second,
+	},
+}
 
 var noCacheHeaders = map[string]string{
 	"Expires":         epoch,
@@ -92,6 +120,18 @@ var hexCharMap = map[byte]byte{
 	'8': '8', '9': '9',
 	'a': 'a', 'b': 'b', 'c': 'c', 'd': 'd', 'e': 'e', 'f': 'f',
 	'A': 'a', 'B': 'b', 'C': 'c', 'D': 'd', 'E': 'e', 'F': 'f',
+}
+
+func debugLog(msg string) {
+	if cfg.Debug {
+		fmt.Fprintln(os.Stderr, msg)
+	}
+}
+
+func resetCaches() {
+	ldapCache.Store(nil)
+	extCache.clear()
+	renderCache.clear()
 }
 
 func panicIf(err error, what ...string) {
@@ -115,6 +155,30 @@ func writeSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set(xssProtectionHeader, xssProtectionValue)
 }
 
+func refreshInterval() time.Duration {
+	minInterval := minRefreshMs * time.Millisecond
+	if maxTime <= 0 {
+		return defaultTimeout * time.Second
+	}
+
+	return max(minInterval, maxTime/refreshDivisor)
+}
+
+func safeRefreshLDAP() {
+	_, err, _ := sfLDAP.Do("ldap-bg", func() (any, error) {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintln(os.Stderr, r)
+			}
+		}()
+
+		fillHash()
+
+		return struct{}{}, nil
+	})
+	panicIf(err)
+}
+
 func newService() *service {
 	mux := http.NewServeMux()
 
@@ -127,14 +191,38 @@ func newService() *service {
 			Addr:              serverPort,
 			Handler:           mux,
 			ReadHeaderTimeout: defaultTimeout * time.Second,
+			ReadTimeout:       defaultReadTimeout * time.Second,
+			WriteTimeout:      defaultWriteTimeout * time.Second,
+			IdleTimeout:       defaultIdleTimeout * time.Second,
 		},
 		Running: make(chan struct{}),
+		stopCh:  make(chan struct{}),
 	}
 }
 
+func (s *service) startBackgroundRefresh() {
+	s.wg.Go(func() {
+		ticker := time.NewTicker(refreshInterval())
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ticker.C:
+				safeRefreshLDAP()
+			}
+		}
+	})
+}
+
 func (s *service) run() error {
+	s.startBackgroundRefresh()
 	close(s.Running)
 	if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		s.stopOnce.Do(func() { close(s.stopCh) })
+		s.wg.Wait()
+
 		return err
 	}
 
@@ -142,7 +230,13 @@ func (s *service) run() error {
 }
 
 func (s *service) shutdown() error {
-	return s.httpServer.Shutdown(context.TODO())
+	s.stopOnce.Do(func() { close(s.stopCh) })
+	s.wg.Wait()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout*time.Second)
+	defer cancel()
+
+	return s.httpServer.Shutdown(ctx)
 }
 
 func main() {
@@ -151,7 +245,7 @@ func main() {
 	err := env.Parse(&cfg)
 	panicIf(err, "while reading configuration")
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
 	svc := newService()
@@ -193,37 +287,6 @@ func healthzHandler(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
-func hsGet(h string) avatar {
-	lock.RLock()
-	defer lock.RUnlock()
-
-	return hs[h]
-}
-
-func hsWrite(h string, av avatar) {
-	lock.Lock()
-	defer lock.Unlock()
-
-	hs[h] = av
-}
-
-func hsDelete(h string) {
-	lock.Lock()
-	defer lock.Unlock()
-
-	delete(hs, h)
-}
-
-func pruneHash() {
-	for h := range hs {
-		av := hsGet(h)
-		if len(av.Image) > 0 && time.Since(av.LastUpdate) > maxTime {
-			fmt.Fprintln(os.Stderr, h+" × cache")
-			hsDelete(h)
-		}
-	}
-}
-
 func sanitizeHexHash(h string) (string, bool) {
 	if len(h) != md5HexLen && len(h) != sha256HexLen {
 		return "", false
@@ -246,14 +309,13 @@ func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout*time.Second)
 	defer cancel()
 
-	url := cfg.GravatarURL + "/" + cleanHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	reqURL := cfg.GravatarURL + "/" + cleanHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, false
 	}
 
-	client := &http.Client{Timeout: defaultTimeout * time.Second}
-	res, err := client.Do(req)
+	res, err := gravatarClient.Do(req)
 	if err != nil {
 		return nil, false
 	}
@@ -267,48 +329,129 @@ func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, bool) {
 	return body, true
 }
 
-func getAvatar(ctx context.Context, h string) avatar {
-	av := hsGet(h)
-	if len(av.Image) > 0 && time.Since(av.LastUpdate) <= maxTime {
-		fmt.Fprintln(os.Stderr, h+" → cached")
-
-		return av
-	}
-
-	pruneHash()
-	fillHash()
-
-	av = hsGet(h)
-	if len(av.Image) > 0 {
-		fmt.Fprintln(os.Stderr, h+" → cached")
-
-		return av
-	}
-
-	fmt.Fprintln(os.Stderr, h+" × LDAP")
-	if cfg.GravatarEnabled {
-		if cleanHash, ok := sanitizeHexHash(h); ok {
-			if body, fetched := fetchGravatar(ctx, cleanHash); fetched {
-				hsWrite(h, avatar{
-					Image:      body,
-					LastUpdate: time.Now(),
-				})
-				fmt.Fprintln(os.Stderr, h+" → Gravatar")
-
-				return hsGet(h)
-			}
+func refreshLDAPSingleflight() {
+	_, err, _ := sfLDAP.Do("ldap", func() (any, error) {
+		snap := ldapCache.Load()
+		if snap != nil && time.Since(snap.updatedAt) <= maxTime {
+			return struct{}{}, nil
 		}
 
-		fmt.Fprintln(os.Stderr, h+" × Gravatar")
+		fillHash()
+
+		return struct{}{}, nil
+	})
+	panicIf(err)
+}
+
+func forceRefreshLDAPSingleflight() {
+	_, err, _ := sfLDAP.Do("ldap-force", func() (any, error) {
+		fillHash()
+
+		return struct{}{}, nil
+	})
+	panicIf(err)
+}
+
+func lookupLDAPAvatar(h string) (avatar, bool) {
+	snap := ldapCache.Load()
+	if snap == nil || time.Since(snap.updatedAt) > maxTime {
+		refreshLDAPSingleflight()
+		snap = ldapCache.Load()
 	}
 
-	fmt.Fprintln(os.Stderr, h+" → default")
-	hsWrite(h, avatar{
-		Image:      defaultAvatar,
-		LastUpdate: time.Now(),
-	})
+	if snap == nil {
+		return avatar{}, false
+	}
 
-	return hsGet(h)
+	av, ok := snap.entries[h]
+	if !ok || len(av.Image) == 0 {
+		return avatar{}, false
+	}
+
+	if time.Since(av.LastUpdate) > maxTime {
+		forceRefreshLDAPSingleflight()
+		snap = ldapCache.Load()
+		av, ok = snap.entries[h]
+		if !ok || len(av.Image) == 0 {
+			return avatar{}, false
+		}
+	}
+
+	return av, true
+}
+
+func resolveExternalBytes(ctx context.Context, h string) []byte {
+	debugLog(h + " × LDAP")
+
+	if !cfg.GravatarEnabled {
+		debugLog(h + " → default")
+
+		return defaultAvatar
+	}
+
+	cleanHash, valid := sanitizeHexHash(h)
+	if !valid {
+		debugLog(h + " × Gravatar")
+		debugLog(h + " → default")
+
+		return defaultAvatar
+	}
+
+	body, fetched := fetchGravatar(context.WithoutCancel(ctx), cleanHash)
+	if !fetched {
+		debugLog(h + " × Gravatar")
+		debugLog(h + " → default")
+
+		return defaultAvatar
+	}
+
+	debugLog(h + " → Gravatar")
+
+	return body
+}
+
+func fetchExternalAvatar(ctx context.Context, h string) avatar {
+	now := time.Now()
+	extKey := cacheKey{hash: h, size: rawAvatarKeySize}
+
+	if cached, ok := extCache.get(extKey, now); ok {
+		debugLog(h + " → cached")
+
+		return avatar{Image: cached.data, LastUpdate: cached.updatedAt}
+	}
+
+	res, err, _ := sfFetch.Do(h, func() (any, error) {
+		checkNow := time.Now()
+		if cached, ok := extCache.get(extKey, checkNow); ok {
+			return avatar{Image: cached.data, LastUpdate: cached.updatedAt}, nil
+		}
+
+		imgBytes := resolveExternalBytes(ctx, h)
+
+		writeNow := time.Now()
+		extCache.set(extKey, cacheItem{
+			data:      imgBytes,
+			updatedAt: writeNow,
+			expiresAt: writeNow.Add(maxTime),
+		})
+
+		return avatar{Image: imgBytes, LastUpdate: writeNow}, nil
+	})
+	panicIf(err)
+
+	av, _ := res.(avatar)
+
+	return av
+}
+
+func getAvatar(ctx context.Context, h string) avatar {
+	if av, ok := lookupLDAPAvatar(h); ok {
+		debugLog(h + " → cached")
+
+		return av
+	}
+
+	return fetchExternalAvatar(ctx, h)
 }
 
 func encodeAvatar(img image.Image, format string) ([]byte, error) {
@@ -380,34 +523,104 @@ func resizeAvatar(img image.Image, targetWidth int) image.Image {
 	return dst
 }
 
+func extractAvatarHash(urlPath string) string {
+	trimmed := strings.TrimPrefix(urlPath, "/avatar/")
+	segment, _, _ := strings.Cut(trimmed, "/")
+	hash, _, _ := strings.Cut(segment, ".")
+
+	return hash
+}
+
+func getRenderedAvatar(ctx context.Context, hash string, size int) cacheItem {
+	key := cacheKey{hash: hash, size: size}
+	if cached, ok := renderCache.get(key, time.Now()); ok {
+		return cached
+	}
+
+	sfKey := hash + ":" + strconv.Itoa(size)
+	res, err, _ := sfRender.Do(sfKey, func() (any, error) {
+		now := time.Now()
+		if cached, ok := renderCache.get(key, now); ok {
+			return cached, nil
+		}
+
+		av := getAvatar(context.WithoutCancel(ctx), hash)
+		img, imgFormat, decErr := image.Decode(bytes.NewReader(av.Image))
+		if decErr != nil {
+			return cacheItem{}, errors.New(decErr.Error() + " while decoding avatar")
+		}
+
+		resizedImg := resizeAvatar(img, size)
+		resizedAvatar, encErr := encodeAvatar(resizedImg, imgFormat)
+		if encErr != nil {
+			return cacheItem{}, errors.New(encErr.Error() + " while encoding image")
+		}
+
+		expiresAt := now.Add(maxTime)
+		if !av.LastUpdate.IsZero() {
+			srcExp := av.LastUpdate.Add(maxTime)
+			if srcExp.Before(expiresAt) {
+				expiresAt = srcExp
+			}
+		}
+
+		item := cacheItem{
+			data:        resizedAvatar,
+			contentType: "image/" + imgFormat,
+			contentLen:  strconv.Itoa(len(resizedAvatar)),
+			etag:        computeETag(resizedAvatar),
+			updatedAt:   now,
+			expiresAt:   expiresAt,
+		}
+		renderCache.set(key, item)
+
+		return item, nil
+	})
+	panicIf(err)
+
+	item, _ := res.(cacheItem)
+
+	return item
+}
+
 func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintln(os.Stderr, r)
+		if rec := recover(); rec != nil {
+			fmt.Fprintln(os.Stderr, rec)
 		}
 	}()
 
-	// read request body
-	_, err := io.ReadAll(r.Body)
-	panicIf(err, "while reading request body")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+
+		return
+	}
 
 	size := parseAvatarSize(r.URL.Query())
+	hash := extractAvatarHash(r.URL.Path)
+	item := getRenderedAvatar(r.Context(), hash, size)
 
-	hash, _, _ := strings.Cut(strings.Split(r.URL.Path, "/")[2], ".")
-	av := getAvatar(r.Context(), hash)
+	writeSecurityHeaders(w)
+	w.Header().Set("Cache-Control", avatarCacheControl)
+	w.Header().Set("ETag", item.etag)
 
-	buf := bytes.NewBuffer(av.Image)
-	img, imgFormat, err := image.Decode(buf)
-	panicIf(err, "while decoding avatar")
+	if etagMatches(r.Header.Get("If-None-Match"), item.etag) {
+		w.WriteHeader(http.StatusNotModified)
 
-	resizedImg := resizeAvatar(img, size)
+		return
+	}
 
-	resizedAvatar, err := encodeAvatar(resizedImg, imgFormat)
-	panicIf(err, "while encoding image")
+	w.Header().Set(contentType, item.contentType)
+	w.Header().Set("Content-Length", item.contentLen)
 
-	w.Header().Set(contentType, "image/"+imgFormat)
-	w.Header().Set("Content-Length", strconv.Itoa(len(resizedAvatar)))
-	if _, err := w.Write(resizedAvatar); err != nil {
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+
+		return
+	}
+
+	if _, err := w.Write(item.data); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
 }

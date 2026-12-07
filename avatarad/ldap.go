@@ -1,25 +1,38 @@
 package main
 
 import (
+	"bytes"
 	"crypto/md5" // #nosec G501
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
 )
 
+const (
+	hashesPerEntry = 2
+)
+
 var (
+	certsMu   sync.RWMutex
 	certsInit = false
 	rootCA    *x509.CertPool
 	tlsConfig tls.Config
 )
 
 func prepareCerts() {
+	certsMu.Lock()
+	defer certsMu.Unlock()
+
+	certsInit = true
 	if !cfg.LdapSSL && !cfg.LdapTLS {
+		tlsConfig = tls.Config{} // #nosec G402
+
 		return
 	}
 
@@ -32,9 +45,9 @@ func prepareCerts() {
 	}
 
 	if len(cfg.CAcrtFile) != 0 {
-		caCert, err := os.ReadFile(cfg.CAcrtFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Unable to read CA certificate: %v\n", err)
+		caCert, readErr := os.ReadFile(cfg.CAcrtFile)
+		if readErr != nil {
+			fmt.Fprintf(os.Stderr, "Unable to read CA certificate: %v\n", readErr)
 		} else if ok := rootCA.AppendCertsFromPEM(caCert); !ok {
 			fmt.Fprintf(os.Stderr, "Unable to add CA certificate\n")
 		}
@@ -47,21 +60,35 @@ func prepareCerts() {
 	}
 }
 
+func currentTLSConfig() *tls.Config {
+	certsMu.RLock()
+	if certsInit {
+		cloned := tlsConfig.Clone()
+		certsMu.RUnlock()
+
+		return cloned
+	}
+	certsMu.RUnlock()
+
+	prepareCerts()
+
+	certsMu.RLock()
+	defer certsMu.RUnlock()
+
+	return tlsConfig.Clone()
+}
+
 func getEntries() []*ldap.Entry {
 	var (
 		l   *ldap.Conn
 		err error
 	)
 
-	if !certsInit {
-		prepareCerts()
-		certsInit = true
-	}
-
+	tlsCfg := currentTLSConfig()
 	ldapServPort := fmt.Sprintf("%s:%d", cfg.LdapServerFQDN, cfg.LdapPort)
 
 	if cfg.LdapSSL {
-		l, err = ldap.DialURL("ldaps://"+ldapServPort, ldap.DialWithTLSConfig(&tlsConfig))
+		l, err = ldap.DialURL("ldaps://"+ldapServPort, ldap.DialWithTLSConfig(tlsCfg))
 	} else {
 		l, err = ldap.DialURL("ldap://" + ldapServPort)
 	}
@@ -72,7 +99,7 @@ func getEntries() []*ldap.Entry {
 	}()
 
 	if !cfg.LdapSSL && cfg.LdapTLS {
-		err = l.StartTLS(&tlsConfig)
+		err = l.StartTLS(tlsCfg)
 		panicIf(err, "while reconnecting to LDAP server "+ldapServPort+" using TLS")
 	}
 
@@ -89,8 +116,27 @@ func getEntries() []*ldap.Entry {
 	return sr.Entries
 }
 
+func storeLDAPEntry(next map[string]avatar, prev *ldapSnapshot, hash string, img []byte, now time.Time) {
+	if prev != nil {
+		if prevAv, ok := prev.entries[hash]; ok && !bytes.Equal(prevAv.Image, img) {
+			renderCache.deleteByHash(hash)
+		}
+	}
+
+	debugLog(hash + " → LDAP")
+	next[hash] = avatar{
+		Image:      img,
+		LastUpdate: now,
+	}
+}
+
 func fillHash() {
-	for _, entry := range getEntries() {
+	entries := getEntries()
+	now := time.Now()
+	prev := ldapCache.Load()
+	next := make(map[string]avatar, len(entries)*hashesPerEntry)
+
+	for _, entry := range entries {
 		mail := entry.GetAttributeValue(cfg.LdapEmailAttr)
 		if len(mail) == 0 {
 			continue
@@ -101,28 +147,23 @@ func fillHash() {
 			continue
 		}
 
-		hash := fmt.Sprintf("%x", md5.Sum([]byte(mail))) // #nosec G401
-		avtr := hsGet(hash)
-		if len(avtr.Image) > 0 && time.Since(avtr.LastUpdate) <= maxTime {
-			continue
-		}
+		md5Hash := fmt.Sprintf("%x", md5.Sum([]byte(mail))) // #nosec G401
+		storeLDAPEntry(next, prev, md5Hash, av, now)
 
-		fmt.Fprintln(os.Stderr, hash+" → LDAP")
-		hsWrite(hash, avatar{
-			Image:      av,
-			LastUpdate: time.Now(),
-		})
-
-		hash = fmt.Sprintf("%x", sha256.Sum256([]byte(mail)))
-		avtr = hsGet(hash)
-		if len(avtr.Image) > 0 && time.Since(avtr.LastUpdate) <= maxTime {
-			continue
-		}
-
-		fmt.Fprintln(os.Stderr, hash+" → LDAP")
-		hsWrite(hash, avatar{
-			Image:      av,
-			LastUpdate: time.Now(),
-		})
+		sha256Hash := fmt.Sprintf("%x", sha256.Sum256([]byte(mail)))
+		storeLDAPEntry(next, prev, sha256Hash, av, now)
 	}
+
+	if prev != nil {
+		for h := range prev.entries {
+			if _, ok := next[h]; !ok {
+				renderCache.deleteByHash(h)
+			}
+		}
+	}
+
+	ldapCache.Store(&ldapSnapshot{
+		entries:   next,
+		updatedAt: now,
+	})
 }

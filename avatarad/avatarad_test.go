@@ -9,11 +9,14 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,7 +130,7 @@ func TestHandleAvatar(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
 	w := httptest.NewRecorder()
@@ -159,7 +162,7 @@ func TestHandleAvatarEve(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
 	w := httptest.NewRecorder()
@@ -191,7 +194,7 @@ func TestHandleAvatarEveUpdate(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
@@ -224,12 +227,18 @@ func TestHandleAvatarEveInvalidate(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
-	av := hsGet(m)
+	snap := ldapCache.Load()
+	cloned := maps.Clone(snap.entries)
+	av := cloned[m]
 	av.LastUpdate = av.LastUpdate.Add(-time.Hour)
-	hsWrite(m, av)
+	cloned[m] = av
+	ldapCache.Store(&ldapSnapshot{
+		entries:   cloned,
+		updatedAt: snap.updatedAt,
+	})
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+m, nil)
@@ -273,7 +282,7 @@ func TestHandleAvatarGitea(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
 	w := httptest.NewRecorder()
@@ -327,7 +336,7 @@ func TestHandleAvatarGiteaPNG(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
 	w := httptest.NewRecorder()
@@ -369,7 +378,7 @@ func TestHandleAvatarGiteaNotFound(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	hs = make(map[string]avatar)
+	resetCaches()
 	fillHash()
 
 	w := httptest.NewRecorder()
@@ -654,6 +663,277 @@ func TestResizeAvatarPalettedPNG(t *testing.T) {
 	if _, _, _, a := scaled.At(0, 0).RGBA(); a != 0 {
 		t.Errorf("Expected transparent top-left corner on paletted PNG, got A=%d", a)
 	}
+}
+
+func TestShardedCacheLRUEvictionAndExpiry(t *testing.T) {
+	const (
+		maxEntries = 16
+		maxBytes   = 64
+		maxItem    = 8
+		ttlSec     = 10
+	)
+
+	cache := newShardedCache(maxEntries, maxBytes, maxItem)
+	now := time.Now()
+	exp := now.Add(ttlSec * time.Second)
+
+	// Item exceeding maxItemSize should not be stored
+	bigKey := cacheKey{hash: "oversized", size: defaultAvatarSize}
+	cache.set(bigKey, cacheItem{data: make([]byte, maxItem+1), expiresAt: exp})
+	if _, ok := cache.get(bigKey, now); ok {
+		t.Errorf("Expected oversized item to be skipped")
+	}
+
+	// Update existing item and deleteByHash
+	k1 := cacheKey{hash: "hash1", size: defaultAvatarSize}
+	cache.set(k1, cacheItem{data: []byte("12"), expiresAt: exp})
+	cache.set(k1, cacheItem{data: []byte("1234"), expiresAt: exp})
+
+	got, ok := cache.get(k1, now)
+	if !ok || string(got.data) != "1234" {
+		t.Fatalf("Expected updated item '1234', got %q (ok=%v)", string(got.data), ok)
+	}
+
+	// Expired item should be evicted on get
+	expKey := cacheKey{hash: "expired", size: defaultAvatarSize}
+	cache.set(expKey, cacheItem{data: []byte("ab"), expiresAt: now.Add(-time.Second)})
+	if _, ok = cache.get(expKey, now); ok {
+		t.Errorf("Expected expired item to miss")
+	}
+
+	// Force per-shard eviction by inserting many items into the same shard
+	for i := range maxEntries * maxItem {
+		cache.set(cacheKey{hash: "evict", size: i}, cacheItem{data: []byte("1234"), expiresAt: exp})
+	}
+
+	cache.deleteByHash("hash1")
+	if _, ok = cache.get(k1, now); ok {
+		t.Errorf("Expected deleteByHash to remove key")
+	}
+}
+
+func makeSmallTestPNG(t *testing.T) []byte {
+	t.Helper()
+
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 120, G: 180, B: 240, A: 255})
+
+	data, err := encodeAvatar(img, strPng)
+	if err != nil {
+		t.Fatalf("encodeAvatar failed: %v", err)
+	}
+
+	return data
+}
+
+func seedCachedTestHash(t *testing.T, hash string, imgData []byte) {
+	t.Helper()
+
+	resetCaches()
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries: map[string]avatar{
+			hash: {Image: imgData, LastUpdate: now},
+		},
+		updatedAt: now,
+	})
+}
+
+func TestETagAndNotModified(t *testing.T) {
+	const testHash = "11111111111111111111111111111111"
+
+	seedCachedTestHash(t, testHash, makeSmallTestPNG(t))
+
+	wGet := httptest.NewRecorder()
+	rGet := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash+".png", nil)
+	avatarHandler(wGet, rGet)
+	etag := wGet.Header().Get("ETag")
+	if wGet.Code != http.StatusOK || etag == "" {
+		t.Fatalf("Want 200 with ETag, got code=%d etag=%q", wGet.Code, etag)
+	}
+
+	for _, hdr := range []string{etag, "W/" + etag, `"other", ` + etag, "*"} {
+		w304 := httptest.NewRecorder()
+		r304 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash, nil)
+		r304.Header.Set("If-None-Match", hdr)
+		avatarHandler(w304, r304)
+		if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 {
+			t.Errorf("Want 304 empty body for If-None-Match=%q, got code=%d len=%d",
+				hdr, w304.Code, w304.Body.Len())
+		}
+	}
+
+	if etagMatches("", etag) || etagMatches(`"mismatch"`, etag) {
+		t.Errorf("Expected non-matching ETag check to return false")
+	}
+}
+
+func TestHeadAndMethodNotAllowed(t *testing.T) {
+	const testHash = "11111111111111111111111111111111"
+
+	seedCachedTestHash(t, testHash, makeSmallTestPNG(t))
+
+	wPost := httptest.NewRecorder()
+	rPost := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/avatar/"+testHash, nil)
+	avatarHandler(wPost, rPost)
+	if wPost.Code != http.StatusMethodNotAllowed {
+		t.Errorf("Want 405 for POST, got %d", wPost.Code)
+	}
+
+	wHead := httptest.NewRecorder()
+	rHead := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/avatar/"+testHash, nil)
+	avatarHandler(wHead, rHead)
+	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 || wHead.Header().Get("Content-Length") == "" {
+		t.Errorf("Unexpected HEAD response: code=%d len=%d", wHead.Code, wHead.Body.Len())
+	}
+}
+
+func TestSingleflightConcurrency(t *testing.T) {
+	const (
+		hash    = "22222222222222222222222222222222"
+		workers = 100
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+hash {
+			hits.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			w.Header().Set(contentType, "image/png")
+			_, _ = w.Write(pngBytes)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	t.Setenv("DEBUG", "true")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries:   map[string]avatar{},
+		updatedAt: now,
+	})
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+				"/avatar/"+hash+"?s=64", nil)
+			avatarHandler(w, r)
+			if w.Code != http.StatusOK {
+				t.Errorf("Unexpected status code: %d", w.Code)
+			}
+		})
+	}
+	wg.Wait()
+
+	if got := hits.Load(); got != 1 {
+		t.Errorf("Expected singleflight to coalesce %d requests into 1 Gravatar hit, got %d", workers, got)
+	}
+}
+
+func TestLDAPSnapshotInvalidationAndHelpers(t *testing.T) {
+	const hash = "33333333333333333333333333333333"
+
+	now := time.Now()
+	prev := &ldapSnapshot{
+		entries: map[string]avatar{
+			hash: {Image: []byte("old"), LastUpdate: now},
+		},
+		updatedAt: now,
+	}
+	renderCache.set(cacheKey{hash: hash, size: defaultAvatarSize}, cacheItem{
+		data:      []byte("rendered"),
+		expiresAt: now.Add(time.Minute),
+	})
+
+	next := make(map[string]avatar)
+	storeLDAPEntry(next, prev, hash, []byte("new"), now)
+	if _, ok := renderCache.get(cacheKey{hash: hash, size: defaultAvatarSize}, now); ok {
+		t.Errorf("Expected renderCache entry to be invalidated when LDAP image changes")
+	}
+
+	origMax := maxTime
+	maxTime = 0
+	if got := refreshInterval(); got != defaultTimeout*time.Second {
+		t.Errorf("Expected fallback refreshInterval, got %v", got)
+	}
+	maxTime = origMax
+
+	// safeRefreshLDAP should recover cleanly when LDAP connection fails
+	resetCaches()
+	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
+	t.Setenv("LDAP_PORT", "1")
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("LDAP_SSL", "false")
+	_ = env.Parse(&cfg)
+
+	certsMu.Lock()
+	certsInit = false
+	certsMu.Unlock()
+	_ = currentTLSConfig()
+
+	origMax = maxTime
+	maxTime = 100 * time.Millisecond
+	bgSvc := newService()
+	bgSvc.startBackgroundRefresh()
+	time.Sleep(75 * time.Millisecond)
+	close(bgSvc.stopCh)
+	bgSvc.wg.Wait()
+	maxTime = origMax
+}
+
+func BenchmarkAvatarHandlerParallel(b *testing.B) {
+	const benchHash = "44444444444444444444444444444444"
+
+	img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
+	pngBytes, err := encodeAvatar(img, strPng)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cfg.Debug = false
+	resetCaches()
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries: map[string]avatar{
+			benchHash: {Image: pngBytes, LastUpdate: now},
+		},
+		updatedAt: now,
+	})
+
+	// Warm rendered cache
+	warmW := httptest.NewRecorder()
+	warmR := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/avatar/"+benchHash+"?s=80", nil)
+	avatarHandler(warmW, warmR)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+				"/avatar/"+benchHash+"?s=80", nil)
+			avatarHandler(w, r)
+		}
+	})
 }
 
 func TestPrepareCertsNoSSL(t *testing.T) {

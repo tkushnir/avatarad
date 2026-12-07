@@ -99,14 +99,15 @@ Currently the `avatarad` service is configured through environment variables. No
 - `LDAP_EMAIL_ATTRIBUTE` (optional, default: `mail`) – user E-mail attribute (hashed as stored in LDAP, without case or whitespace normalization)
 - `GRAVATAR_ENABLED` (optional, default: `false`) – whether to try fetching avatars from Gravatar service when not found in LDAP
 - `GRAVATAR_URL` (optional, default: `https://secure.gravatar.com/avatar`) – base URL for Gravatar service
+- `DEBUG` (optional, default: `false`) – enable verbose per-request cache trace logging to `stderr`
 
 ## how it works
 
-- **Startup & LDAP errors:** On startup, `avatarad` synchronously connects to the LDAP server and preloads user avatars into memory. If the LDAP connection, bind, or search fails at startup, the service terminates immediately. During subsequent HTTP requests, LDAP errors are recovered per request without stopping the daemon.
+- **Startup, background refresh & LDAP errors:** On startup, `avatarad` synchronously connects to the LDAP server and preloads user avatars into an immutable in-memory snapshot (`atomic.Pointer` for lock-free reads). If the initial LDAP connection, bind, or search fails at startup, the service terminates immediately. While running, a background worker periodically refreshes the LDAP snapshot (every 15 minutes) without blocking HTTP traffic; transient LDAP errors are recovered without stopping the daemon.
 - **Lookup order:**
-  1. Look up the requested hash in the in-memory cache.
-  2. If missing or expired, prune expired cache entries and reload user avatars from LDAP (indexed by both MD5 and SHA-256 hashes of `LDAP_EMAIL_ATTRIBUTE`).
-  3. If the userpic is still not found and `GRAVATAR_ENABLED=true`, `avatarad` requests it from `GRAVATAR_URL` (with a 3-second timeout).
+  1. Look up the pre-rendered `(hash, size)` response in the sharded in-memory LRU cache (bounded to 4096 entries / 64 MiB).
+  2. On a render-cache miss (coalesced via `singleflight`), look up the userpic in the lock-free LDAP snapshot (indexed by both MD5 and SHA-256 hashes of `LDAP_EMAIL_ATTRIBUTE`).
+  3. If the userpic is not in LDAP and `GRAVATAR_ENABLED=true`, `avatarad` requests it from `GRAVATAR_URL` (coalesced via `singleflight`, using a pooled HTTP client with a 3-second timeout).
   4. If Gravatar is disabled (`GRAVATAR_ENABLED=false`) or does not have an avatar for the hash, the built-in default avatar is used.
-- **In-memory cache & 30-minute TTL:** All avatars — fetched from LDAP, fetched from Gravatar, and the fallback default avatar (negative caching) — are cached **in memory only** (never written to disk) with a fixed TTL of **30 minutes**. Consequently, if a user's avatar is added or updated in LDAP or Gravatar after their hash was already requested, `avatarad` will continue serving the cached image for up to 30 minutes (or until the service is restarted).
+- **In-memory cache, 30-minute TTL & HTTP caching:** Source avatars (from LDAP, Gravatar, and negative-cached default avatars) and rendered `(hash, size)` responses are cached **in memory only** (never written to disk) in bounded LRU structures with a **30-minute TTL**. Responses include `ETag` and `Cache-Control: public, max-age=1800` headers and support `If-None-Match` (`304 Not Modified`) as well as `GET` and `HEAD` requests.
 - **Image formats:** Only **JPEG** and **PNG** images are supported (other formats such as GIF or WebP will fail decoding). An extension in the request URL (such as `.jpg` or `.png`) does not convert the image format — the response `Content-Type` (`image/jpeg` or `image/png`) always matches the source image format.

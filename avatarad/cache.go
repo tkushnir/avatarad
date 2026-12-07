@@ -1,0 +1,239 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"sync"
+	"time"
+)
+
+type cacheKey struct {
+	hash string
+	size int
+}
+
+type cacheItem struct {
+	data        []byte
+	contentType string
+	contentLen  string
+	etag        string
+	updatedAt   time.Time
+	expiresAt   time.Time
+}
+
+type lruNode struct {
+	prev *lruNode
+	next *lruNode
+	key  cacheKey
+	item cacheItem
+}
+
+type cacheShard struct {
+	mu          sync.Mutex
+	items       map[cacheKey]*lruNode
+	root        lruNode
+	curBytes    int
+	maxEntries  int
+	maxBytes    int
+	maxItemSize int
+}
+
+type shardedCache struct {
+	shards [numCacheShards]cacheShard
+}
+
+type ldapSnapshot struct {
+	entries   map[string]avatar
+	updatedAt time.Time
+}
+
+const (
+	numCacheShards         = 16
+	shardMask              = numCacheShards - 1
+	fnvOffset32            = 2166136261
+	fnvPrime32             = 16777619
+	kibibyte               = 1024
+	mebibyte               = 1024 * kibibyte
+	defaultCacheMaxEntries = 4096
+	defaultCacheMaxBytes   = 64 * mebibyte
+	defaultMaxItemBytes    = 4 * mebibyte
+	rawAvatarKeySize       = -1
+	etagPrefixBytes        = 16
+	shiftByte1             = 8
+	shiftByte2             = 16
+	shiftByte3             = 24
+	byteMask               = 0xff
+)
+
+func newShardedCache(maxEntries, maxBytes, maxItemBytes int) *shardedCache {
+	entriesPerShard := max(1, maxEntries/numCacheShards)
+	bytesPerShard := max(1, maxBytes/numCacheShards)
+
+	c := &shardedCache{}
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.items = make(map[cacheKey]*lruNode)
+		s.root.next = &s.root
+		s.root.prev = &s.root
+		s.maxEntries = entriesPerShard
+		s.maxBytes = bytesPerShard
+		s.maxItemSize = maxItemBytes
+	}
+
+	return c
+}
+
+func (c *shardedCache) shardFor(key cacheKey) *cacheShard {
+	var h uint32 = fnvOffset32
+	for i := range len(key.hash) {
+		h ^= uint32(key.hash[i])
+		h *= fnvPrime32
+	}
+
+	uSize := uint32(key.size) // #nosec G115
+	h ^= uSize & byteMask
+	h *= fnvPrime32
+	h ^= (uSize >> shiftByte1) & byteMask
+	h *= fnvPrime32
+	h ^= (uSize >> shiftByte2) & byteMask
+	h *= fnvPrime32
+	h ^= (uSize >> shiftByte3) & byteMask
+	h *= fnvPrime32
+
+	return &c.shards[h&shardMask]
+}
+
+func (c *shardedCache) get(key cacheKey, now time.Time) (cacheItem, bool) {
+	return c.shardFor(key).get(key, now)
+}
+
+func (c *shardedCache) set(key cacheKey, item cacheItem) {
+	c.shardFor(key).set(key, item)
+}
+
+func (c *shardedCache) deleteByHash(hash string) {
+	for i := range c.shards {
+		c.shards[i].deleteByHash(hash)
+	}
+}
+
+func (c *shardedCache) clear() {
+	for i := range c.shards {
+		c.shards[i].clear()
+	}
+}
+
+func (s *cacheShard) unlink(n *lruNode) {
+	n.prev.next = n.next
+	n.next.prev = n.prev
+	n.prev = nil
+	n.next = nil
+}
+
+func (s *cacheShard) pushFront(n *lruNode) {
+	n.next = s.root.next
+	n.prev = &s.root
+	s.root.next.prev = n
+	s.root.next = n
+}
+
+func (s *cacheShard) removeNode(n *lruNode) {
+	s.unlink(n)
+	delete(s.items, n.key)
+	s.curBytes -= len(n.item.data)
+}
+
+func (s *cacheShard) get(key cacheKey, now time.Time) (cacheItem, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	node, ok := s.items[key]
+	if !ok {
+		return cacheItem{}, false
+	}
+
+	if !now.Before(node.item.expiresAt) {
+		s.removeNode(node)
+
+		return cacheItem{}, false
+	}
+
+	s.unlink(node)
+	s.pushFront(node)
+
+	return node.item, true
+}
+
+func (s *cacheShard) set(key cacheKey, item cacheItem) {
+	itemSize := len(item.data)
+	if itemSize > s.maxItemSize {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.items[key]; ok {
+		s.curBytes += itemSize - len(existing.item.data)
+		existing.item = item
+		s.unlink(existing)
+		s.pushFront(existing)
+	} else {
+		node := &lruNode{key: key, item: item}
+		s.items[key] = node
+		s.pushFront(node)
+		s.curBytes += itemSize
+	}
+
+	for len(s.items) > s.maxEntries || s.curBytes > s.maxBytes {
+		s.removeNode(s.root.prev)
+	}
+}
+
+func (s *cacheShard) deleteByHash(hash string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for k, node := range s.items {
+		if k.hash == hash {
+			s.removeNode(node)
+		}
+	}
+}
+
+func (s *cacheShard) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.items = make(map[cacheKey]*lruNode)
+	s.root.next = &s.root
+	s.root.prev = &s.root
+	s.curBytes = 0
+}
+
+func computeETag(data []byte) string {
+	sum := sha256.Sum256(data)
+
+	return `"` + hex.EncodeToString(sum[:etagPrefixBytes]) + `"`
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+
+	for part := range strings.SplitSeq(ifNoneMatch, ",") {
+		candidate := strings.TrimSpace(part)
+		if candidate == "*" {
+			return true
+		}
+
+		candidate = strings.TrimPrefix(candidate, "W/")
+		if candidate == etag {
+			return true
+		}
+	}
+
+	return false
+}
