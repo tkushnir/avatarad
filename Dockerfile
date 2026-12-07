@@ -1,4 +1,4 @@
-FROM alpine:3.21.3
+FROM alpine:3.25.0
 
 LABEL maintainer="timophey@kushnir.msk.ru"
 
