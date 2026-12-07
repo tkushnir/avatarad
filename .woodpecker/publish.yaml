@@ -32,7 +32,7 @@ services:
 
 steps:
   - name: golang lint
-    image: golangci/golangci-lint:v2.0.2
+    image: golangci/golangci-lint:v2.15.0
     environment:
       <<: *go_env
     commands:

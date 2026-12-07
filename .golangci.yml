@@ -3,11 +3,13 @@ version: "2"
 linters:
   default: none
   enable:
+  - arangolint
   - asasalint
   - asciicheck
   - bidichk
   - bodyclose
   - canonicalheader
+  - clickhouselint
   - containedctx
   - contextcheck
   - copyloopvar
@@ -18,17 +20,19 @@ linters:
   #- dupl
   - dupword
   - durationcheck
+  - embeddedstructfieldcheck
   #- err113
   - errcheck
   - errchkjson
   - errname
   - errorlint
   - exhaustive
-  #- exhaustruct
+  #- exhaustruct_v5
   - exptostd
   - fatcontext
   - forbidigo
   - forcetypeassert
+  - funcorder
   - funlen
   - ginkgolinter
   - gocheckcompilerdirectives
@@ -39,11 +43,12 @@ linters:
   - goconst
   - gocritic
   - gocyclo
+  - godoclint
   - godot
   - godox
   - goheader
   - gomoddirectives
-  - gomodguard
+  - gomodguard_v2
   - goprintffuncname
   - gosec
   - gosmopolitan
@@ -55,6 +60,7 @@ linters:
   - ineffassign
   - interfacebloat
   - intrange
+  - iotamixing
   - ireturn
   - lll
   - loggercheck
@@ -63,6 +69,7 @@ linters:
   - mirror
   - misspell
   - mnd
+  - modernize
   - musttag
   - nakedret
   #- nestif
@@ -71,6 +78,7 @@ linters:
   - nilnil
   - nlreturn
   #- noctx
+  #- noinlineerr
   - nolintlint
   - nonamedreturns
   - nosprintfhostport
@@ -97,6 +105,7 @@ linters:
   - tparallel
   - unconvert
   - unparam
+  - unqueryvet
   - unused
   #- usestdlibvars
   - usetesting
@@ -104,7 +113,7 @@ linters:
   - wastedassign
   - whitespace
   #- wrapcheck
-  #- wsl
+  #- wsl_v5
   - zerologlint
 
 formatters:

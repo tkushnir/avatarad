@@ -56,7 +56,9 @@ const (
 	defaultJpegQuality  = 90
 	frameOptionsHeader  = "X-Frame-Options"
 	frameOptionsValue   = "DENY"
+	md5HexLen           = 32
 	serverPort          = ":8080"
+	sha256HexLen        = 64
 	xssProtectionHeader = "X-XSS-Protection"
 	xssProtectionValue  = "1; mode=block"
 )
@@ -77,6 +79,14 @@ var noCacheHeaders = map[string]string{
 	"Cache-Control":   "no-cache, no-store, no-transform, must-revalidate, private, max-age=0",
 	"Pragma":          "no-cache",
 	"X-Accel-Expires": "0",
+}
+
+var hexCharMap = map[byte]byte{
+	'0': '0', '1': '1', '2': '2', '3': '3',
+	'4': '4', '5': '5', '6': '6', '7': '7',
+	'8': '8', '9': '9',
+	'a': 'a', 'b': 'b', 'c': 'c', 'd': 'd', 'e': 'e', 'f': 'f',
+	'A': 'a', 'B': 'b', 'C': 'c', 'D': 'd', 'E': 'e', 'F': 'f',
 }
 
 func panicIf(err error, what ...string) {
@@ -209,6 +219,24 @@ func pruneHash() {
 	}
 }
 
+func sanitizeHexHash(h string) (string, bool) {
+	if len(h) != md5HexLen && len(h) != sha256HexLen {
+		return "", false
+	}
+
+	buf := make([]byte, len(h))
+	for i := range len(h) {
+		b, ok := hexCharMap[h[i]]
+		if !ok {
+			return "", false
+		}
+
+		buf[i] = b
+	}
+
+	return string(buf), true
+}
+
 func getAvatar(h string) avatar {
 	var (
 		body []byte
@@ -226,8 +254,8 @@ func getAvatar(h string) avatar {
 			return av
 		}
 		fmt.Fprintln(os.Stderr, h+" × LDAP")
-		if cfg.GravatarEnabled {
-			res, err := http.Get(cfg.GravatarURL + "/" + h + "?s=490&d=" + strconv.Itoa(http.StatusNotFound))
+		if cleanHash, ok := sanitizeHexHash(h); cfg.GravatarEnabled && ok {
+			res, err := http.Get(cfg.GravatarURL + "/" + cleanHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound))
 			if err == nil && res.StatusCode == http.StatusOK {
 				body, err = io.ReadAll(res.Body)
 				cerr := res.Body.Close()
@@ -302,7 +330,7 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 		avatar        avatar
 	)
 
-	hash := strings.Split(strings.Split(r.URL.Path, "/")[2], ".")[0]
+	hash, _, _ := strings.Cut(strings.Split(r.URL.Path, "/")[2], ".")
 	avatar = getAvatar(hash)
 
 	buf := bytes.NewBuffer(avatar.Image)

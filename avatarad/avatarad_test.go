@@ -369,6 +369,23 @@ func TestHandleAvatarError(_ *testing.T) {
 	avatarHandler(nil, nil)
 }
 
+func TestSanitizeHexHash(t *testing.T) {
+	const validMD5 = "38Ff3520bdcc16a3bbe247f78a8e1610"
+
+	got, ok := sanitizeHexHash(validMD5)
+	if !ok || got != "38ff3520bdcc16a3bbe247f78a8e1610" {
+		t.Errorf("Expected sanitized hash, got %q (ok=%v)", got, ok)
+	}
+
+	if _, ok = sanitizeHexHash("invalid-length"); ok {
+		t.Errorf("Expected invalid length hash to be rejected")
+	}
+
+	if _, ok = sanitizeHexHash("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"); ok {
+		t.Errorf("Expected non-hex hash to be rejected")
+	}
+}
+
 func TestPanicIf(t *testing.T) {
 	err := errTestErrorMsg
 
