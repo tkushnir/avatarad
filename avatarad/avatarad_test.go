@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/caarlos0/env/v10"
+	"github.com/caarlos0/env/v11"
 )
 
 type Version struct {

@@ -57,7 +57,7 @@ steps:
         done
 
   - name: test
-    image: golang:1.24.2
+    image: golang:1.27.4
     environment:
       <<: [*ldap_env, *go_env]
       PRG_VERSION: *prg_version
@@ -68,7 +68,7 @@ steps:
       - go test -test.v -coverprofile=coverage.out -ldflags "-X 'main.pkgVersion=$PRG_VERSION.$CI_BUILD_NUMBER'" -o avatarad.x ./avatarad/...
 
   - name: build program
-    image: golang:1.24.2-alpine3.21
+    image: golang:1.27.4-alpine3.24
     environment:
       <<: *go_env
       PRG_VERSION: *prg_version
