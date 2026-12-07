@@ -884,11 +884,6 @@ func TestLDAPSnapshotInvalidationAndHelpers(t *testing.T) {
 	t.Setenv("LDAP_SSL", "false")
 	_ = env.Parse(&cfg)
 
-	certsMu.Lock()
-	certsInit = false
-	certsMu.Unlock()
-	_ = currentTLSConfig()
-
 	origMax = maxTime
 	maxTime = 100 * time.Millisecond
 	bgSvc := newService()

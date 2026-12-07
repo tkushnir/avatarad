@@ -29,10 +29,7 @@ func prepareCerts() {
 	certsMu.Lock()
 	defer certsMu.Unlock()
 
-	certsInit = true
 	if !cfg.LdapSSL && !cfg.LdapTLS {
-		tlsConfig = tls.Config{} // #nosec G402
-
 		return
 	}
 
@@ -58,6 +55,7 @@ func prepareCerts() {
 		ServerName:         cfg.LdapServerFQDN,
 		RootCAs:            rootCA,
 	}
+	certsInit = true
 }
 
 func currentTLSConfig() *tls.Config {
@@ -84,11 +82,10 @@ func getEntries() []*ldap.Entry {
 		err error
 	)
 
-	tlsCfg := currentTLSConfig()
 	ldapServPort := fmt.Sprintf("%s:%d", cfg.LdapServerFQDN, cfg.LdapPort)
 
 	if cfg.LdapSSL {
-		l, err = ldap.DialURL("ldaps://"+ldapServPort, ldap.DialWithTLSConfig(tlsCfg))
+		l, err = ldap.DialURL("ldaps://"+ldapServPort, ldap.DialWithTLSConfig(currentTLSConfig()))
 	} else {
 		l, err = ldap.DialURL("ldap://" + ldapServPort)
 	}
@@ -99,7 +96,7 @@ func getEntries() []*ldap.Entry {
 	}()
 
 	if !cfg.LdapSSL && cfg.LdapTLS {
-		err = l.StartTLS(tlsCfg)
+		err = l.StartTLS(currentTLSConfig())
 		panicIf(err, "while reconnecting to LDAP server "+ldapServPort+" using TLS")
 	}
 
