@@ -30,9 +30,8 @@ type Conf struct {
 }
 
 const (
-	ldapPort    = "389"
-	gravatarURL = "http://secure.gravatar.com/avatar"
-	strJpeg     = "jpeg"
+	ldapPort = "389"
+	strJpeg  = "jpeg"
 )
 
 var (
@@ -244,13 +243,63 @@ func TestHandleAvatarEveInvalidate(t *testing.T) {
 }
 
 func TestHandleAvatarGitea(t *testing.T) {
+	const m string = "b3ba9ac9a9461847e97fa0c39b4ba531"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+m {
+			w.Header().Set(contentType, "image/jpeg")
+			_, _ = w.Write(defaultAvatar)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
 	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
 	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
 	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
 	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
 	t.Setenv("LDAP_VERIFY_CERT", "false")
 	t.Setenv("GRAVATAR_ENABLED", "true")
-	t.Setenv("GRAVATAR_URL", gravatarURL)
+	t.Setenv("GRAVATAR_URL", srv.URL)
+
+	_ = env.Parse(&cfg)
+
+	hs = make(map[string]avatar)
+	fillHash()
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/avatar/"+m, nil)
+
+	avatarHandler(w, r)
+
+	if got, want := w.Code, http.StatusOK; want != got {
+		t.Errorf("Want response code %d, got %d", want, got)
+	}
+
+	_, imgType, err := image.Decode(w.Body)
+	if err != nil {
+		t.Errorf("%v while decoding response body", err)
+	}
+
+	if got, want := imgType, strJpeg; got != want {
+		t.Errorf("Want image type '%s', got '%s'", want, got)
+	}
+}
+
+func TestHandleAvatarGiteaNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
 
 	_ = env.Parse(&cfg)
 
@@ -271,7 +320,7 @@ func TestHandleAvatarGitea(t *testing.T) {
 		t.Errorf("%v while decoding response body", err)
 	}
 
-	if got, want := imgType, "jpeg"; got != want {
+	if got, want := imgType, strJpeg; got != want {
 		t.Errorf("Want image type '%s', got '%s'", want, got)
 	}
 }
