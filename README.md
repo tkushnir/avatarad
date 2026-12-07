@@ -1,7 +1,7 @@
 # avatarad
 Gravatar-like LDAP avatar proxy service
 
-[![Build Status](https://cloud.drone.io/api/badges/tkushnir/avatarad/status.svg)](https://cloud.drone.io/tkushnir/avatarad)
+[![Build Status](https://woodpecker.timophey73.info/api/badges/2/status.svg?branch=main)](https://woodpecker.timophey73.info/repos/2)
 [![Go Report Card](https://goreportcard.com/badge/github.com/tkushnir/avatarad)](https://goreportcard.com/report/github.com/tkushnir/avatarad)
 
 Sources can be found at https://github.com/tkushnir/avatarad
@@ -10,7 +10,7 @@ Docker hub project is here https://hub.docker.com/r/timophey73/avatarad
 
 Currently only OpenLDAP servers are supported, but you may try it with MS AD.
 
-Gravatar URL format is fully compatible with the service, but only `size` parameter is taken into account.
+Gravatar URL format is fully compatible with the service, though only the `s` / `size` query parameter (image width in pixels, default: `80`) is taken into account; other Gravatar parameters are ignored.
 
 ## usage (docker)
 
@@ -61,7 +61,7 @@ OK
 version:
 ```
 # curl -fsS http://192.168.1.1:8080/version
-{"version":"0.3.0.117"}
+{"version":"0.4.0.15"}
 ```
 
 ## available options

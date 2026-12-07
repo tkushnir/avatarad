@@ -1,5 +1,9 @@
 when:
   - event: [push, pull_request, cron, manual]
+    path:
+      exclude:
+        - '*.md'
+        - '**/*.md'
 
 variables:
   - &prg_version "0.4.0"
