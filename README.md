@@ -10,7 +10,10 @@ Docker hub project is here https://hub.docker.com/r/timophey73/avatarad
 
 Currently only OpenLDAP servers are supported, but you may try it with MS AD.
 
-Gravatar URL format is fully compatible with the service, though only the `s` / `size` query parameter (image width in pixels, default: `80`) is taken into account; other Gravatar parameters are ignored.
+Gravatar URL format (`/avatar/<hash>`) is compatible with the service:
+- Both **MD5** (32 lowercase hex characters) and **SHA-256** (64 lowercase hex characters) e-mail hashes are supported.
+- Optional file extensions in the URL (e.g. `/avatar/<hash>.jpg` or `/avatar/<hash>.png`) are accepted.
+- Only the `s` / `size` query parameter is taken into account (`s` takes precedence over `size`): it sets the output image width in pixels while preserving aspect ratio (default: `80`; `0` keeps the original image dimensions). All other Gravatar query parameters are ignored.
 
 ## usage (docker)
 
@@ -18,6 +21,20 @@ Simple way to use the `avatarad` service is to run the docker command:
 
 ```shell
 docker run --rm \
+    -e LDAP_SERVER_FQDN=ldap.example.org \
+    -e LDAP_BIND_USER=cn=admin,dc=example,dc=org \
+    -e LDAP_BIND_PASSWORD=S3cr3t \
+    -e LDAP_USER_BASE=ou=users,dc=example,dc=org \
+    -p 8080:8080 \
+    timophey73/avatarad
+```
+
+If your LDAP server uses a certificate issued by a private/internal CA (certificate verification is enabled by default via `LDAP_SSL=true` and `LDAP_VERIFY_CERT=true`), mount the CA certificate file into the container and point `LDAP_SSL_CACERT_FILE` to it:
+
+```shell
+docker run --rm \
+    -v /path/to/ca.crt:/ca.crt:ro \
+    -e LDAP_SSL_CACERT_FILE=/ca.crt \
     -e LDAP_SERVER_FQDN=ldap.example.org \
     -e LDAP_BIND_USER=cn=admin,dc=example,dc=org \
     -e LDAP_BIND_PASSWORD=S3cr3t \
@@ -45,14 +62,14 @@ services:
 After that you could access the URL in your browser (change the IP-address):
 
 ```
-http://192.168.1.1:8080/avatar/00000000000000000000000000000000
+http://192.168.1.1:8080/avatar/00000000000000000000000000000000?s=200
 ```
 
-If you need to access the `avatarad` service with SSL (HTTPS), you should use proxy service (nginx, ha-proxy, traefik or similar). No support for SSL is planned in the `avatarad` service.
+If you need to access the `avatarad` service with SSL (HTTPS), you should use proxy service (nginx, ha-proxy, traefik or similar). No support for incoming HTTPS is planned in the `avatarad` service (it always listens on HTTP `:8080`).
 
 Currently there are some neat features supported:
 
-healthz:
+healthz (checks HTTP server liveness on `:8080` only; does not query the LDAP server):
 ```
 # curl -fsS http://192.168.1.1:8080/healthz; echo
 OK
@@ -69,20 +86,27 @@ version:
 Currently the `avatarad` service is configured through environment variables. No command line options and no plans for them.
 
 - `LDAP_SERVER_FQDN` (**required**) – fully qualified domain name of the LDAP server
-- `LDAP_PORT` (optional, default: `636`) – TCP port the LDAP server listens on (may be 389 for ldap:// and 636 for ldaps://)
-- `LDAP_SSL_CACERT_FILE` (optional) – path to root CA certificate file
-- `LDAP_SSL` (optional, default: `true`) – whether SSL should be used to connect the LDAP server (ldaps://)
-- `LDAP_TLS` (optional, default: `false`) – whether TLS should be used to connect the LDAP server (ldap:// + TLS)
-- `LDAP_VERIFY_CERT` (optional, default: `true`) – whether the LDAP server SSL certificate should be verified
+- `LDAP_PORT` (optional, default: `636`) – TCP port the LDAP server listens on (typically `636` for `ldaps://` and `389` for `ldap://`)
+- `LDAP_SSL_CACERT_FILE` (optional) – path to root CA certificate file (PEM)
+- `LDAP_SSL` (optional, default: `true`) – whether SSL should be used to connect to the LDAP server (`ldaps://`). Takes precedence over `LDAP_TLS`
+- `LDAP_TLS` (optional, default: `false`) – whether StartTLS should be used (`ldap://` + StartTLS). Requires `LDAP_SSL=false` (e.g. `LDAP_SSL=false`, `LDAP_TLS=true`, `LDAP_PORT=389`); for plain unencrypted `ldap://`, set both `LDAP_SSL=false` and `LDAP_TLS=false`
+- `LDAP_VERIFY_CERT` (optional, default: `true`) – whether the LDAP server SSL/TLS certificate should be verified
 - `LDAP_BIND_USER` (**required**) – LDAP manager user dn (e.g. `cn=admin,dc=example,dc=org`)
 - `LDAP_BIND_PASSWORD` (**required**) – LDAP manager password
 - `LDAP_USER_BASE` (**required**) – LDAP subtree holding user accounts (e.g. `ou=People,dc=example,dc=org`)
 - `LDAP_USER_FILTER` (optional, default: `(objectclass=inetOrgPerson)`) – filter users accounts
-- `LDAP_AVATAR_ATTRIBUTE` (optional, default: `jpegPhoto`) – user avatar attribute
-- `LDAP_EMAIL_ATTRIBUTE` (optional, default: `mail`) – user E-mail attribute
-- `GRAVATAR_ENABLED` (optional, default: `false`) – whether to try fetching avatars from Gravatar service
+- `LDAP_AVATAR_ATTRIBUTE` (optional, default: `jpegPhoto`) – user avatar binary attribute (must contain JPEG or PNG image data)
+- `LDAP_EMAIL_ATTRIBUTE` (optional, default: `mail`) – user E-mail attribute (hashed as stored in LDAP, without case or whitespace normalization)
+- `GRAVATAR_ENABLED` (optional, default: `false`) – whether to try fetching avatars from Gravatar service when not found in LDAP
 - `GRAVATAR_URL` (optional, default: `https://secure.gravatar.com/avatar`) – base URL for Gravatar service
 
-If Gravatar is *disabled* (`GRAVATAR_ENABLED = false`), the `avatarad` service tries to fetch a userpic from LDAP. If the userpic is not found the default avatar is used.
+## how it works
 
-If Gravatar is *enabled* and local (LDAP) userpic is not found, the `avatarad` service tries to cache Gravatar userpic locally.
+- **Startup & LDAP errors:** On startup, `avatarad` synchronously connects to the LDAP server and preloads user avatars into memory. If the LDAP connection, bind, or search fails at startup, the service terminates immediately. During subsequent HTTP requests, LDAP errors are recovered per request without stopping the daemon.
+- **Lookup order:**
+  1. Look up the requested hash in the in-memory cache.
+  2. If missing or expired, prune expired cache entries and reload user avatars from LDAP (indexed by both MD5 and SHA-256 hashes of `LDAP_EMAIL_ATTRIBUTE`).
+  3. If the userpic is still not found and `GRAVATAR_ENABLED=true`, `avatarad` requests it from `GRAVATAR_URL` (with a 3-second timeout).
+  4. If Gravatar is disabled (`GRAVATAR_ENABLED=false`) or does not have an avatar for the hash, the built-in default avatar is used.
+- **In-memory cache & 30-minute TTL:** All avatars — fetched from LDAP, fetched from Gravatar, and the fallback default avatar (negative caching) — are cached **in memory only** (never written to disk) with a fixed TTL of **30 minutes**. Consequently, if a user's avatar is added or updated in LDAP or Gravatar after their hash was already requested, `avatarad` will continue serving the cached image for up to 30 minutes (or until the service is restarted).
+- **Image formats:** Only **JPEG** and **PNG** images are supported (other formats such as GIF or WebP will fail decoding). An extension in the request URL (such as `.jpg` or `.png`) does not convert the image format — the response `Content-Type` (`image/jpeg` or `image/png`) always matches the source image format.
