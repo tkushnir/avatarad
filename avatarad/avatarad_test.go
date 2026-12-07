@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -463,6 +466,193 @@ func TestFetchGravatarInvalidURL(t *testing.T) {
 
 	if _, ok := fetchGravatar(context.Background(), "b3ba9ac9a9461847e97fa0c39b4ba531"); ok {
 		t.Errorf("Expected invalid Gravatar URL to fail")
+	}
+}
+
+func TestParseAvatarSize(t *testing.T) {
+	tests := []struct {
+		query string
+		want  int
+	}{
+		{"", defaultAvatarSize},
+		{"s=", defaultAvatarSize},
+		{"s=120", 120},
+		{"size=150", 150},
+		{"s=120&size=150", 120},
+		{"s=0", 0},
+		{"s=2048", maxAvatarSize},
+		{"s=5000", maxAvatarSize},
+		{"s=99999999999999999999999999", maxAvatarSize},
+		{"s=5000abc", defaultAvatarSize},
+		{"s=-10", defaultAvatarSize},
+		{"s=-99999999999999999999999999", defaultAvatarSize},
+		{"s=invalid", defaultAvatarSize},
+	}
+
+	for _, tc := range tests {
+		vals, err := url.ParseQuery(tc.query)
+		if err != nil {
+			t.Fatalf("unexpected ParseQuery error for %q: %v", tc.query, err)
+		}
+
+		if got := parseAvatarSize(vals); got != tc.want {
+			t.Errorf("parseAvatarSize(%q) = %d, want %d", tc.query, got, tc.want)
+		}
+	}
+}
+
+func TestResizeAvatarDimensions(t *testing.T) {
+	const (
+		origW   = 120
+		origH   = 60
+		scaledW = 40
+		scaledH = 20
+		wideW   = 400
+		wideH   = 1
+		smallW  = 20
+	)
+
+	src := image.NewNRGBA(image.Rect(0, 0, origW, origH))
+
+	if got := resizeAvatar(src, 0); got != src {
+		t.Errorf("Expected original image when targetWidth is 0")
+	}
+
+	if got := resizeAvatar(src, origW); got != src {
+		t.Errorf("Expected original image when targetWidth equals source width")
+	}
+
+	empty := image.NewRGBA(image.Rect(0, 0, 0, 0))
+	if got := resizeAvatar(empty, scaledW); got != empty {
+		t.Errorf("Expected empty image to be returned unchanged")
+	}
+
+	scaled := resizeAvatar(src, scaledW)
+	if scaled.Bounds().Dx() != scaledW || scaled.Bounds().Dy() != scaledH {
+		t.Errorf("Got dimensions %dx%d, want %dx%d",
+			scaled.Bounds().Dx(), scaled.Bounds().Dy(), scaledW, scaledH)
+	}
+
+	wide := image.NewRGBA(image.Rect(0, 0, wideW, wideH))
+	clamped := resizeAvatar(wide, smallW)
+	if clamped.Bounds().Dx() != smallW || clamped.Bounds().Dy() != minAvatarSize {
+		t.Errorf("Got clamped dimensions %dx%d, want %dx%d",
+			clamped.Bounds().Dx(), clamped.Bounds().Dy(), smallW, minAvatarSize)
+	}
+}
+
+func buildTransparentTestImage() *image.NRGBA {
+	const (
+		dim        = 100
+		innerStart = 40
+		innerEnd   = 60
+		edgeLow    = 39
+		edgeHigh   = 60
+		edgeAlpha  = 40
+		fullByte   = 255
+	)
+
+	img := image.NewNRGBA(image.Rect(0, 0, dim, dim))
+	for y := range dim {
+		for x := range dim {
+			switch {
+			case x >= innerStart && x < innerEnd && y >= innerStart && y < innerEnd:
+				img.SetNRGBA(x, y, color.NRGBA{R: fullByte, G: fullByte, B: fullByte, A: fullByte})
+			case x == edgeLow || x == edgeHigh:
+				img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: edgeAlpha})
+			default:
+				img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+			}
+		}
+	}
+
+	return img
+}
+
+func assertValidPremultipliedAlpha(t *testing.T, img image.Image) {
+	t.Helper()
+
+	bounds := img.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			r, g, b, a := img.At(x, y).RGBA()
+			if r > a || g > a || b > a {
+				t.Fatalf("Invalid premultiplied alpha at (%d,%d): R=%d G=%d B=%d A=%d",
+					x, y, r, g, b, a)
+			}
+		}
+	}
+}
+
+func verifyTransparentPNGSize(t *testing.T, src image.Image, targetSize int) {
+	t.Helper()
+
+	const (
+		fullAlpha = 0xffff
+		halfDiv   = 2
+	)
+
+	scaled := resizeAvatar(src, targetSize)
+	assertValidPremultipliedAlpha(t, scaled)
+
+	encoded, err := encodeAvatar(scaled, strPng)
+	if err != nil {
+		t.Fatalf("encodeAvatar failed for size %d: %v", targetSize, err)
+	}
+
+	decoded, format, err := image.Decode(bytes.NewReader(encoded))
+	if err != nil || format != strPng {
+		t.Fatalf("Decode PNG failed for size %d (format=%s): %v", targetSize, format, err)
+	}
+
+	assertValidPremultipliedAlpha(t, decoded)
+
+	if r, g, b, a := decoded.At(0, 0).RGBA(); a != 0 || r != 0 || g != 0 || b != 0 {
+		t.Errorf("Expected transparent corner (0,0) for size %d, got RGBA=(%d,%d,%d,%d)",
+			targetSize, r, g, b, a)
+	}
+
+	mid := targetSize / halfDiv
+	if r, _, _, a := decoded.At(mid, mid).RGBA(); a != fullAlpha || r != fullAlpha {
+		t.Errorf("Expected opaque white center for size %d, got R=%d A=%d", targetSize, r, a)
+	}
+}
+
+func TestResizeAvatarPNGTransparency(t *testing.T) {
+	const (
+		downSize = 53
+		upSize   = 130
+	)
+
+	src := buildTransparentTestImage()
+
+	for _, targetSize := range []int{downSize, upSize} {
+		verifyTransparentPNGSize(t, src, targetSize)
+	}
+}
+
+func TestResizeAvatarPalettedPNG(t *testing.T) {
+	const (
+		srcSize  = 16
+		destSize = 32
+		halfSize = 8
+		fullByte = 255
+	)
+
+	palette := color.Palette{
+		color.NRGBA{R: 0, G: 0, B: 0, A: 0},
+		color.NRGBA{R: fullByte, G: 0, B: 0, A: fullByte},
+	}
+	palImg := image.NewPaletted(image.Rect(0, 0, srcSize, srcSize), palette)
+	for y := halfSize; y < srcSize; y++ {
+		for x := halfSize; x < srcSize; x++ {
+			palImg.SetColorIndex(x, y, 1)
+		}
+	}
+
+	scaled := resizeAvatar(palImg, destSize)
+	if _, _, _, a := scaled.At(0, 0).RGBA(); a != 0 {
+		t.Errorf("Expected transparent top-left corner on paletted PNG, got A=%d", a)
 	}
 }
 

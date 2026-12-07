@@ -12,7 +12,9 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -20,7 +22,7 @@ import (
 	"time"
 
 	"github.com/caarlos0/env/v11"
-	"github.com/nfnt/resize"
+	"golang.org/x/image/draw"
 )
 
 type config struct {
@@ -52,11 +54,14 @@ type avatar struct {
 
 const (
 	contentType         = "Content-Type"
-	defaultTimeout      = 3
+	defaultAvatarSize   = 80
 	defaultJpegQuality  = 90
+	defaultTimeout      = 3
 	frameOptionsHeader  = "X-Frame-Options"
 	frameOptionsValue   = "DENY"
+	maxAvatarSize       = 2048
 	md5HexLen           = 32
+	minAvatarSize       = 1
 	serverPort          = ":8080"
 	sha256HexLen        = 64
 	xssProtectionHeader = "X-XSS-Protection"
@@ -320,6 +325,61 @@ func encodeAvatar(img image.Image, format string) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+func parseAvatarSize(q url.Values) int {
+	const (
+		decimalBase   = 10
+		decimalDigits = "0123456789"
+	)
+
+	qSize := ""
+	if s, ok := q["s"]; ok {
+		qSize = s[0]
+	} else if s, ok := q["size"]; ok {
+		qSize = s[0]
+	}
+
+	if qSize == "" {
+		return defaultAvatarSize
+	}
+
+	val := 0
+	clamped := false
+	for i := range len(qSize) {
+		d := strings.IndexByte(decimalDigits, qSize[i])
+		if d < 0 {
+			return defaultAvatarSize
+		}
+
+		if !clamped {
+			val = val*decimalBase + d
+			if val > maxAvatarSize {
+				val = maxAvatarSize
+				clamped = true
+			}
+		}
+	}
+
+	return val
+}
+
+func resizeAvatar(img image.Image, targetWidth int) image.Image {
+	srcBounds := img.Bounds()
+	srcWidth := srcBounds.Dx()
+	srcHeight := srcBounds.Dy()
+
+	if targetWidth <= 0 || srcWidth <= 0 || srcHeight <= 0 || targetWidth == srcWidth {
+		return img
+	}
+
+	scaledHeight := int(math.Round(float64(srcHeight) * float64(targetWidth) / float64(srcWidth)))
+	targetHeight := max(minAvatarSize, scaledHeight)
+
+	dst := image.NewRGBA(image.Rect(0, 0, targetWidth, targetHeight))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, srcBounds, draw.Src, nil)
+
+	return dst
+}
+
 func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -331,36 +391,18 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	_, err := io.ReadAll(r.Body)
 	panicIf(err, "while reading request body")
 
-	var size uint64
-
-	q := r.URL.Query()
-	size = 80
-	qSize := ""
-	if s, ok := q["s"]; ok {
-		qSize = s[0]
-	} else if s, ok := q["size"]; ok {
-		qSize = s[0]
-	}
-	if s, err := strconv.ParseUint(qSize, 10, 64); err == nil {
-		size = s
-	}
-
-	var (
-		resizedImg    image.Image
-		resizedAvatar []byte
-		avatar        avatar
-	)
+	size := parseAvatarSize(r.URL.Query())
 
 	hash, _, _ := strings.Cut(strings.Split(r.URL.Path, "/")[2], ".")
-	avatar = getAvatar(r.Context(), hash)
+	av := getAvatar(r.Context(), hash)
 
-	buf := bytes.NewBuffer(avatar.Image)
+	buf := bytes.NewBuffer(av.Image)
 	img, imgFormat, err := image.Decode(buf)
 	panicIf(err, "while decoding avatar")
 
-	resizedImg = resize.Resize(uint(size), 0, img, resize.Lanczos3)
+	resizedImg := resizeAvatar(img, size)
 
-	resizedAvatar, err = encodeAvatar(resizedImg, imgFormat)
+	resizedAvatar, err := encodeAvatar(resizedImg, imgFormat)
 	panicIf(err, "while encoding image")
 
 	w.Header().Set(contentType, "image/"+imgFormat)
