@@ -42,6 +42,7 @@ type config struct {
 	LdapEmailAttr          string `env:"LDAP_EMAIL_ATTRIBUTE"        envDefault:"mail"`
 	GravatarEnabled        bool   `env:"GRAVATAR_ENABLED"            envDefault:"false"`
 	GravatarURL            string `env:"GRAVATAR_URL"                envDefault:"https://secure.gravatar.com/avatar"`
+	GravatarRPS            int    `env:"GRAVATAR_RPS"                envDefault:"30"`
 	ListenAddr             string `env:"LISTEN_ADDR"                 envDefault:":8080"`
 	AllowMD5               bool   `env:"ALLOW_MD5"                   envDefault:"true"`
 	VersionEndpointEnabled bool   `env:"VERSION_ENDPOINT_ENABLED"    envDefault:"true"`
@@ -75,9 +76,11 @@ const (
 	cspValue                 = "default-src 'none'; frame-ancestors 'none'"
 	defaultAvatarSize        = 80
 	defaultCacheHash         = "default"
+	defaultGravatarRPS       = 30
 	defaultIdleTimeout       = 60
 	defaultJpegQuality       = 90
 	defaultMaxHeaderSize     = 16 * kibibyte
+	defaultNegCacheMaxMem    = mebibyte
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
@@ -106,6 +109,7 @@ const (
 
 var (
 	cfg = config{
+		GravatarRPS:            defaultGravatarRPS,
 		ListenAddr:             serverPort,
 		AllowMD5:               true,
 		VersionEndpointEnabled: true,
@@ -115,7 +119,9 @@ var (
 	ldapCache        atomic.Pointer[ldapSnapshot]
 	lastLDAPFailNano atomic.Int64
 	extCache         = newShardedCache(defaultCacheMaxEntries, defaultCacheMaxBytes, defaultMaxItemBytes)
+	extNegCache      = newShardedCache(defaultCacheMaxEntries, defaultNegCacheMaxMem, defaultMaxItemBytes)
 	renderCache      = newShardedCache(defaultCacheMaxEntries, defaultCacheMaxBytes, defaultMaxItemBytes)
+	gravatarLimiter  = newTokenBucket(defaultGravatarRPS)
 	gravatarSem      = make(chan struct{}, maxConcurrentGravatar)
 	renderSem        = make(chan struct{}, maxConcurrentRenders)
 	sfLDAP           singleflight.Group
@@ -164,7 +170,9 @@ func resetCaches() {
 	ldapCache.Store(nil)
 	lastLDAPFailNano.Store(0)
 	extCache.clear()
+	extNegCache.clear()
 	renderCache.clear()
+	gravatarLimiter.reset()
 }
 
 func panicIf(err error, what ...string) {
@@ -600,6 +608,24 @@ func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool) {
 	return body, false
 }
 
+func lookupExtCache(extKey cacheKey, now time.Time) (extFetchResult, bool) {
+	if cached, ok := extCache.get(extKey, now); ok {
+		return cachedExtResult(cached), true
+	}
+
+	if cached, ok := extNegCache.get(extKey, now); ok {
+		return cachedExtResult(cached), true
+	}
+
+	return extFetchResult{}, false
+}
+
+func allowGravatarRequest(now time.Time) bool {
+	gravatarLimiter.configure(cfg.GravatarRPS, now)
+
+	return gravatarLimiter.allow(now)
+}
+
 func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 	if !cfg.GravatarEnabled {
 		debugLog(cleanHash + logMissLDAP)
@@ -611,31 +637,44 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 	now := time.Now()
 	extKey := cacheKey{hash: cleanHash, size: rawAvatarKeySize}
 
-	if cached, ok := extCache.get(extKey, now); ok {
+	if out, ok := lookupExtCache(extKey, now); ok {
 		debugLog(cleanHash + " → cached")
-		out := cachedExtResult(cached)
 
 		return out.av, out.isDefault
 	}
 
 	res, _, _ := sfFetch.Do(cleanHash, func() (any, error) {
 		checkNow := time.Now()
-		if cached, ok := extCache.get(extKey, checkNow); ok {
-			return cachedExtResult(cached), nil
+		if out, ok := lookupExtCache(extKey, checkNow); ok {
+			return out, nil
+		}
+
+		if !allowGravatarRequest(checkNow) {
+			debugLog(cleanHash + " × Gravatar")
+			debugLog(cleanHash + logDefault)
+
+			return extFetchResult{
+				av:        avatar{Image: defaultAvatar, LastUpdate: checkNow},
+				isDefault: true,
+			}, nil
 		}
 
 		imgBytes, isDefault := resolveExternalBytes(ctx, cleanHash)
 
 		writeNow := time.Now()
-		item := cacheItem{
-			updatedAt: writeNow,
-			expiresAt: writeNow.Add(maxTime),
-			isDefault: isDefault,
+		if isDefault {
+			extNegCache.set(extKey, cacheItem{
+				updatedAt: writeNow,
+				expiresAt: writeNow.Add(maxTime),
+				isDefault: true,
+			})
+		} else {
+			extCache.set(extKey, cacheItem{
+				data:      imgBytes,
+				updatedAt: writeNow,
+				expiresAt: writeNow.Add(maxTime),
+			})
 		}
-		if !isDefault {
-			item.data = imgBytes
-		}
-		extCache.set(extKey, item)
 
 		return extFetchResult{
 			av:        avatar{Image: imgBytes, LastUpdate: writeNow},

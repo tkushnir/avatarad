@@ -1511,3 +1511,95 @@ func TestStaleWhileRevalidateOnLDAPFailure(t *testing.T) {
 		t.Errorf("Expected lastLDAPFailNano to be recorded after failed LDAP refresh")
 	}
 }
+
+func TestGravatarNegativeCacheIsolatedFromPositive(t *testing.T) {
+	const (
+		positiveHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		negFlood     = defaultCacheMaxEntries * 2
+	)
+
+	resetCaches()
+	now := time.Now()
+	exp := now.Add(time.Minute)
+	posKey := cacheKey{hash: positiveHash, size: rawAvatarKeySize}
+	extCache.set(posKey, cacheItem{
+		data:      makeSmallTestPNG(t),
+		updatedAt: now,
+		expiresAt: exp,
+	})
+
+	for i := range negFlood {
+		negKey := cacheKey{hash: fmt.Sprintf("%032x", i), size: rawAvatarKeySize}
+		extNegCache.set(negKey, cacheItem{
+			updatedAt: now,
+			expiresAt: exp,
+			isDefault: true,
+		})
+	}
+
+	if _, ok := extCache.get(posKey, now); !ok {
+		t.Errorf("Expected positive extCache entry to remain unaffected by negative cache flood")
+	}
+}
+
+func TestGravatarRateLimiter(t *testing.T) {
+	const (
+		hashA        = "cccccccccccccccccccccccccccccccc"
+		hashB        = "dddddddddddddddddddddddddddddddd"
+		expectedHits = 2
+		refillDelay  = 1100 * time.Millisecond
+	)
+
+	unlimited := newTokenBucket(0)
+	if !unlimited.allow(time.Now()) {
+		t.Errorf("Expected zero-RPS token bucket to allow unlimited requests")
+	}
+
+	pngBytes := makeSmallTestPNG(t)
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set(contentType, mimePng)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	t.Setenv("GRAVATAR_RPS", "1")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: time.Now()})
+
+	w1 := httptest.NewRecorder()
+	r1 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+hashA, nil)
+	avatarHandler(w1, r1)
+	if w1.Code != http.StatusOK || w1.Header().Get(contentType) != mimePng {
+		t.Fatalf("Expected first request to fetch PNG, got code=%d ct=%q",
+			w1.Code, w1.Header().Get(contentType))
+	}
+
+	w2 := httptest.NewRecorder()
+	r2 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+hashB, nil)
+	avatarHandler(w2, r2)
+	if w2.Code != http.StatusOK || w2.Header().Get(contentType) != mimeJpeg || hits.Load() != 1 {
+		t.Errorf("Expected second immediate request to be rate-limited: code=%d ct=%q hits=%d",
+			w2.Code, w2.Header().Get(contentType), hits.Load())
+	}
+
+	time.Sleep(refillDelay)
+
+	w3 := httptest.NewRecorder()
+	r3 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+hashB, nil)
+	avatarHandler(w3, r3)
+	if w3.Code != http.StatusOK || w3.Header().Get(contentType) != mimePng || hits.Load() != expectedHits {
+		t.Errorf("Expected request after refill to fetch PNG: code=%d ct=%q hits=%d",
+			w3.Code, w3.Header().Get(contentType), hits.Load())
+	}
+}

@@ -110,6 +110,7 @@ Currently the `avatarad` service is configured through environment variables. No
 - `LDAP_EMAIL_ATTRIBUTE` (optional, default: `mail`) – user E-mail attribute (multi-valued supported; trimmed and lowercased before hashing per Gravatar specification)
 - `GRAVATAR_ENABLED` (optional, default: `false`) – whether to try fetching avatars from Gravatar service when not found in LDAP
 - `GRAVATAR_URL` (optional, default: `https://secure.gravatar.com/avatar`) – base URL for Gravatar service (`http://` or `https://`; redirects are disabled)
+- `GRAVATAR_RPS` (optional, default: `30`) – maximum outbound requests per second to Gravatar (`0` disables rate limiting)
 - `LISTEN_ADDR` (optional, default: `:8080`) – HTTP listen address (e.g. `127.0.0.1:8080`)
 - `ALLOW_MD5` (optional, default: `true`) – whether legacy MD5 e-mail hashes are accepted (set to `false` to enforce SHA-256 only)
 - `VERSION_ENDPOINT_ENABLED` (optional, default: `true`) – whether `/version` endpoint is enabled (set to `false` to return `404`)
