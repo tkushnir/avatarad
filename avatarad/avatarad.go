@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -16,10 +17,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -151,6 +154,9 @@ var gravatarClient = &http.Client{
 		MaxIdleConns:        maxIdleConns,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
 		IdleConnTimeout:     idleConnTimeoutSec * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 	},
 }
 
@@ -319,14 +325,33 @@ func (s *service) run() error {
 	return nil
 }
 
-func (s *service) shutdown() error {
+func (s *service) shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	s.wg.Wait()
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout*time.Second)
 	defer cancel()
 
-	return s.httpServer.Shutdown(ctx)
+	return s.httpServer.Shutdown(shutdownCtx)
+}
+
+func runWithContext(ctx context.Context, svc *service) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- svc.run()
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		<-svc.Running
+		if shutErr := svc.shutdown(ctx); shutErr != nil {
+			return shutErr
+		}
+
+		return <-errCh
+	}
 }
 
 func main() {
@@ -336,8 +361,12 @@ func main() {
 	panicIf(err, "while reading configuration")
 
 	if cfg.GravatarEnabled {
-		_, err = validateGravatarURL(cfg.GravatarURL)
-		panicIf(err, "while validating Gravatar URL")
+		baseURL, urlErr := validateGravatarURL(cfg.GravatarURL)
+		panicIf(urlErr, "while validating Gravatar URL")
+
+		if strings.HasPrefix(baseURL, "http://") {
+			fmt.Fprintln(os.Stderr, "WARNING: GRAVATAR_URL uses unencrypted HTTP; prefer HTTPS")
+		}
 	}
 
 	resetCaches()
@@ -345,8 +374,10 @@ func main() {
 	panicIf(err, "while loading LDAP avatars")
 
 	svc := newService()
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	if err := svc.run(); err != nil {
+	if err := runWithContext(sigCtx, svc); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
 }

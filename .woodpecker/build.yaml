@@ -71,7 +71,7 @@ steps:
     environment:
       <<: *go_env
     commands:
-      - go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   - name: wait ldap online
     image: mbentley/ldap-utils:latest@sha256:605c6c6f8b50012f530d64b6319a43324cf22ebb3b64e7098cf475c81ba4d606

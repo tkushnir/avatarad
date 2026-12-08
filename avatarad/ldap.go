@@ -248,7 +248,7 @@ func indexLDAPEntry(entry *ldap.Entry, next map[string]avatar, now time.Time) {
 	}
 
 	if len(av) > maxLDAPAvatarBytes {
-		fmt.Fprintf(os.Stderr, "Skipping oversized LDAP avatar (%d bytes) for %s\n", len(av), entry.DN)
+		fmt.Fprintf(os.Stderr, "Skipping oversized LDAP avatar (%d bytes) for %q\n", len(av), entry.DN)
 
 		return
 	}

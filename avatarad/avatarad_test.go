@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1010,11 +1011,43 @@ func TestRunService(t *testing.T) {
 
 	// do checks here
 
-	if err := svc.shutdown(); err != nil {
+	if err := svc.shutdown(context.Background()); err != nil {
 		t.Errorf("Cannot shutdown service gracefully")
 	}
 
 	<-svcDone
+}
+
+func TestRunWithContextGracefulShutdown(t *testing.T) {
+	prevAddr := cfg.ListenAddr
+	cfg.ListenAddr = "127.0.0.1:0"
+	defer func() { cfg.ListenAddr = prevAddr }()
+
+	svc := newService()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithContext(ctx, svc)
+	}()
+
+	<-svc.Running
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Errorf("Expected graceful shutdown without error, got %v", err)
+	}
+}
+
+func TestGravatarClientTLSMinVersion(t *testing.T) {
+	tr, ok := gravatarClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatalf("Expected gravatarClient.Transport with non-nil TLSClientConfig")
+	}
+
+	if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Errorf("Expected TLS MinVersion %d, got %d", tls.VersionTLS12, tr.TLSClientConfig.MinVersion)
+	}
 }
 
 func TestMainBindError(t *testing.T) {
