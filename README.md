@@ -89,7 +89,7 @@ OK
 version:
 ```
 # curl -fsS http://192.168.1.1:8080/version
-{"version":"0.5.0.13"}
+{"version":"0.6.0.15"}
 ```
 
 ## available options
