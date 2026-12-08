@@ -67,6 +67,14 @@ type extFetchResult struct {
 	isDefault bool
 }
 
+type gravatarStatus uint8
+
+const (
+	gravatarTransientErr gravatarStatus = iota
+	gravatarNotFound
+	gravatarFound
+)
+
 const (
 	avatarCacheControl       = "public, max-age=1800"
 	contentType              = "Content-Type"
@@ -89,6 +97,7 @@ const (
 	idleConnTimeoutSec       = 90
 	ldapRetryBackoffSec      = 30
 	logDefault               = " → default"
+	logMissGravatar          = " × Gravatar"
 	logMissLDAP              = " × LDAP"
 	maxAvatarSize            = 2048
 	maxConcurrentGravatar    = 16
@@ -472,44 +481,63 @@ func acquireGravatarSlot(ctx context.Context) bool {
 	}
 }
 
-func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, bool) {
+func classifyGravatarResponse(statusCode int, respCT string, body []byte) gravatarStatus {
+	switch statusCode {
+	case http.StatusOK:
+		if validateGravatarResponse(statusCode, respCT, body) {
+			return gravatarFound
+		}
+
+		return gravatarNotFound
+	case http.StatusNotFound:
+		return gravatarNotFound
+	default:
+		return gravatarTransientErr
+	}
+}
+
+func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, gravatarStatus) {
 	safeHash, valid := sanitizeHexHash(cleanHash)
 	if !valid {
-		return nil, false
+		return nil, gravatarNotFound
 	}
 
 	baseURL, urlErr := validateGravatarURL(cfg.GravatarURL)
 	if urlErr != nil {
-		return nil, false
+		return nil, gravatarTransientErr
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout*time.Second)
 	defer cancel()
 
 	if !acquireGravatarSlot(reqCtx) {
-		return nil, false
+		return nil, gravatarTransientErr
 	}
 	defer func() { <-gravatarSem }()
 
 	reqURL := baseURL + "/" + safeHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil) // #nosec G704
 	if err != nil {
-		return nil, false
+		return nil, gravatarTransientErr
 	}
 
 	res, err := gravatarClient.Do(req) // #nosec G704
 	if err != nil {
-		return nil, false
+		return nil, gravatarTransientErr
 	}
 
 	body, readErr := io.ReadAll(io.LimitReader(res.Body, maxRawAvatarBytes+1))
 	closeErr := res.Body.Close()
-	if readErr != nil || closeErr != nil ||
-		!validateGravatarResponse(res.StatusCode, res.Header.Get(contentType), body) {
-		return nil, false
+	if readErr != nil || closeErr != nil {
+		return nil, gravatarTransientErr
 	}
 
-	return body, true
+	status := classifyGravatarResponse(res.StatusCode, res.Header.Get(contentType), body)
+	if status != gravatarFound {
+		return nil, status
+	}
+
+	return body, gravatarFound
 }
 
 func ensureFreshLDAPSnapshot() *ldapSnapshot {
@@ -578,13 +606,13 @@ func cachedExtResult(cached cacheItem) extFetchResult {
 	}
 }
 
-func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool) {
+func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool, bool) {
 	cleanHash, valid := sanitizeHexHash(h)
 	if !valid {
 		debugLog("invalid × LDAP")
 		debugLog("invalid → default")
 
-		return defaultAvatar, true
+		return defaultAvatar, true, false
 	}
 
 	debugLog(cleanHash + logMissLDAP)
@@ -592,20 +620,28 @@ func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool) {
 	if !cfg.GravatarEnabled {
 		debugLog(cleanHash + logDefault)
 
-		return defaultAvatar, true
+		return defaultAvatar, true, false
 	}
 
-	body, fetched := fetchGravatar(ctx, cleanHash)
-	if !fetched {
-		debugLog(cleanHash + " × Gravatar")
+	body, status := fetchGravatar(ctx, cleanHash)
+	switch status {
+	case gravatarFound:
+		debugLog(cleanHash + " → Gravatar")
+
+		return body, false, true
+	case gravatarNotFound:
+		debugLog(cleanHash + logMissGravatar)
 		debugLog(cleanHash + logDefault)
 
-		return defaultAvatar, true
+		return defaultAvatar, true, true
+	case gravatarTransientErr:
+		debugLog(cleanHash + logMissGravatar)
+		debugLog(cleanHash + logDefault)
+
+		return defaultAvatar, true, false
 	}
 
-	debugLog(cleanHash + " → Gravatar")
-
-	return body, false
+	return defaultAvatar, true, false
 }
 
 func lookupExtCache(extKey cacheKey, now time.Time) (extFetchResult, bool) {
@@ -626,6 +662,56 @@ func allowGravatarRequest(now time.Time) bool {
 	return gravatarLimiter.allow(now)
 }
 
+func storeExternalCache(extKey cacheKey, imgBytes []byte, isDefault bool, writeNow time.Time) {
+	if isDefault {
+		extNegCache.set(extKey, cacheItem{
+			updatedAt: writeNow,
+			expiresAt: writeNow.Add(maxTime),
+			isDefault: true,
+		})
+
+		return
+	}
+
+	extCache.set(extKey, cacheItem{
+		data:      imgBytes,
+		updatedAt: writeNow,
+		expiresAt: writeNow.Add(maxTime),
+	})
+}
+
+func doExternalFetch(ctx context.Context, cleanHash string, extKey cacheKey) (any, error) {
+	sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout*time.Second)
+	defer cancel()
+
+	checkNow := time.Now()
+	if out, ok := lookupExtCache(extKey, checkNow); ok {
+		return out, nil
+	}
+
+	if !allowGravatarRequest(checkNow) {
+		debugLog(cleanHash + logMissGravatar)
+		debugLog(cleanHash + logDefault)
+
+		return extFetchResult{
+			av:        avatar{Image: defaultAvatar, LastUpdate: checkNow},
+			isDefault: true,
+		}, nil
+	}
+
+	imgBytes, isDefault, cacheable := resolveExternalBytes(sharedCtx, cleanHash)
+
+	writeNow := time.Now()
+	if cacheable {
+		storeExternalCache(extKey, imgBytes, isDefault, writeNow)
+	}
+
+	return extFetchResult{
+		av:        avatar{Image: imgBytes, LastUpdate: writeNow},
+		isDefault: isDefault,
+	}, nil
+}
+
 func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 	if !cfg.GravatarEnabled {
 		debugLog(cleanHash + logMissLDAP)
@@ -643,48 +729,22 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 		return out.av, out.isDefault
 	}
 
-	res, _, _ := sfFetch.Do(cleanHash, func() (any, error) {
-		checkNow := time.Now()
-		if out, ok := lookupExtCache(extKey, checkNow); ok {
-			return out, nil
-		}
+	if ctx.Err() != nil {
+		return avatar{Image: defaultAvatar}, true
+	}
 
-		if !allowGravatarRequest(checkNow) {
-			debugLog(cleanHash + " × Gravatar")
-			debugLog(cleanHash + logDefault)
-
-			return extFetchResult{
-				av:        avatar{Image: defaultAvatar, LastUpdate: checkNow},
-				isDefault: true,
-			}, nil
-		}
-
-		imgBytes, isDefault := resolveExternalBytes(ctx, cleanHash)
-
-		writeNow := time.Now()
-		if isDefault {
-			extNegCache.set(extKey, cacheItem{
-				updatedAt: writeNow,
-				expiresAt: writeNow.Add(maxTime),
-				isDefault: true,
-			})
-		} else {
-			extCache.set(extKey, cacheItem{
-				data:      imgBytes,
-				updatedAt: writeNow,
-				expiresAt: writeNow.Add(maxTime),
-			})
-		}
-
-		return extFetchResult{
-			av:        avatar{Image: imgBytes, LastUpdate: writeNow},
-			isDefault: isDefault,
-		}, nil
+	ch := sfFetch.DoChan(cleanHash, func() (any, error) {
+		return doExternalFetch(ctx, cleanHash, extKey)
 	})
 
-	out, _ := res.(extFetchResult)
+	select {
+	case res := <-ch:
+		out, _ := res.Val.(extFetchResult)
 
-	return out.av, out.isDefault
+		return out.av, out.isDefault
+	case <-ctx.Done():
+		return avatar{Image: defaultAvatar}, true
+	}
 }
 
 func getAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
@@ -875,35 +935,52 @@ func renderAvatarBytes(ctx context.Context, av avatar, size int, now time.Time) 
 	}, nil
 }
 
+func doRenderAvatar(ctx context.Context, key cacheKey, av avatar, size int) (any, error) {
+	sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultWriteTimeout*time.Second)
+	defer cancel()
+
+	now := time.Now()
+	if cached, ok := renderCache.get(key, now); ok {
+		return cached, nil
+	}
+
+	item, renderErr := renderAvatarBytes(sharedCtx, av, size, now)
+	if renderErr != nil {
+		return cacheItem{}, renderErr
+	}
+
+	renderCache.set(key, item)
+
+	return item, nil
+}
+
 func renderAndCache(ctx context.Context, cacheHash string, av avatar, size int) (cacheItem, error) {
 	key := cacheKey{hash: cacheHash, size: size}
 	if cached, ok := renderCache.get(key, time.Now()); ok {
 		return cached, nil
 	}
 
-	sfKey := cacheHash + ":" + strconv.Itoa(size)
-	res, err, _ := sfRender.Do(sfKey, func() (any, error) {
-		now := time.Now()
-		if cached, ok := renderCache.get(key, now); ok {
-			return cached, nil
-		}
-
-		item, renderErr := renderAvatarBytes(ctx, av, size, now)
-		if renderErr != nil {
-			return cacheItem{}, renderErr
-		}
-
-		renderCache.set(key, item)
-
-		return item, nil
-	})
-	if err != nil {
-		return cacheItem{}, err
+	if ctx.Err() != nil {
+		return cacheItem{}, errRenderBusy
 	}
 
-	item, _ := res.(cacheItem)
+	sfKey := cacheHash + ":" + strconv.Itoa(size)
+	ch := sfRender.DoChan(sfKey, func() (any, error) {
+		return doRenderAvatar(ctx, key, av, size)
+	})
 
-	return item, nil
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return cacheItem{}, res.Err
+		}
+
+		item, _ := res.Val.(cacheItem)
+
+		return item, nil
+	case <-ctx.Done():
+		return cacheItem{}, errRenderBusy
+	}
 }
 
 func getRenderedAvatar(ctx context.Context, hash string, size int) (cacheItem, error) {

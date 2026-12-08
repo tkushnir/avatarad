@@ -490,7 +490,7 @@ func TestFetchGravatarInvalidURL(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	if _, ok := fetchGravatar(context.Background(), "b3ba9ac9a9461847e97fa0c39b4ba531"); ok {
+	if _, status := fetchGravatar(context.Background(), "b3ba9ac9a9461847e97fa0c39b4ba531"); status == gravatarFound {
 		t.Errorf("Expected invalid Gravatar URL to fail")
 	}
 }
@@ -1211,7 +1211,7 @@ func TestFetchGravatarOversizedBody(t *testing.T) {
 	t.Setenv("GRAVATAR_URL", srv.URL)
 	_ = env.Parse(&cfg)
 
-	if _, ok := fetchGravatar(context.Background(), testHash); ok {
+	if _, status := fetchGravatar(context.Background(), testHash); status == gravatarFound {
 		t.Errorf("Expected oversized Gravatar response to be rejected")
 	}
 }
@@ -1347,8 +1347,8 @@ func TestGravatarRedirectAndValidation(t *testing.T) {
 	t.Setenv("GRAVATAR_URL", redirectSrv.URL)
 	_ = env.Parse(&cfg)
 
-	if _, ok := fetchGravatar(context.Background(), testHash); ok {
-		t.Errorf("Expected Gravatar redirect to be blocked")
+	if _, status := fetchGravatar(context.Background(), testHash); status != gravatarTransientErr {
+		t.Errorf("Expected Gravatar redirect to be treated as transient error, got %d", status)
 	}
 
 	if targetHits.Load() != 0 {
@@ -1356,8 +1356,8 @@ func TestGravatarRedirectAndValidation(t *testing.T) {
 	}
 
 	cfg.GravatarURL = htmlSrv.URL
-	if _, ok := fetchGravatar(context.Background(), testHash); ok {
-		t.Errorf("Expected non-image Gravatar response to be rejected")
+	if _, status := fetchGravatar(context.Background(), testHash); status != gravatarNotFound {
+		t.Errorf("Expected non-image Gravatar response to be rejected as not found, got %d", status)
 	}
 
 	if _, err := validateGravatarURL("file:///etc/passwd"); err == nil {
@@ -1601,5 +1601,158 @@ func TestGravatarRateLimiter(t *testing.T) {
 	if w3.Code != http.StatusOK || w3.Header().Get(contentType) != mimePng || hits.Load() != expectedHits {
 		t.Errorf("Expected request after refill to fetch PNG: code=%d ct=%q hits=%d",
 			w3.Code, w3.Header().Get(contentType), hits.Load())
+	}
+}
+
+func TestGravatarTransientErrorNotCached(t *testing.T) {
+	const testHash = "88888888888888888888888888888888"
+
+	pngBytes := makeSmallTestPNG(t)
+	var attempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+
+			return
+		}
+
+		w.Header().Set(contentType, mimePng)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: time.Now()})
+
+	w1 := httptest.NewRecorder()
+	r1 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash, nil)
+	avatarHandler(w1, r1)
+	if w1.Code != http.StatusOK || w1.Header().Get(contentType) != mimeJpeg {
+		t.Fatalf("Expected default JPEG fallback on transient 503, got code=%d ct=%q",
+			w1.Code, w1.Header().Get(contentType))
+	}
+
+	w2 := httptest.NewRecorder()
+	r2 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash, nil)
+	avatarHandler(w2, r2)
+	if w2.Code != http.StatusOK || w2.Header().Get(contentType) != mimePng {
+		t.Errorf("Expected retry to fetch PNG after transient error, got code=%d ct=%q (attempts=%d)",
+			w2.Code, w2.Header().Get(contentType), attempts.Load())
+	}
+}
+
+func TestClientCancelDoesNotPoisonGravatarCache(t *testing.T) {
+	const (
+		testHash   = "99999999999999999999999999999999"
+		slowWaitMs = 50
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set(contentType, mimePng)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: time.Now()})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(ctx1, http.MethodGet, "/avatar/"+testHash, nil)
+		avatarHandler(w, r)
+	})
+
+	<-started
+	cancel1()
+	time.Sleep(slowWaitMs * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	w2 := httptest.NewRecorder()
+	r2 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash, nil)
+	avatarHandler(w2, r2)
+	if w2.Code != http.StatusOK || w2.Header().Get(contentType) != mimePng {
+		t.Errorf("Expected real PNG avatar after peer cancel, got code=%d ct=%q",
+			w2.Code, w2.Header().Get(contentType))
+	}
+}
+
+func TestClientCancelDoesNotFailPeerRenderSingleflight(t *testing.T) {
+	const (
+		testHash   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		waitStepMs = 20
+	)
+
+	seedCachedTestHash(t, testHash, makeSmallTestPNG(t))
+
+	for range maxConcurrentRenders {
+		renderSem <- struct{}{}
+	}
+	released := false
+	defer func() {
+		if !released {
+			for range maxConcurrentRenders {
+				<-renderSem
+			}
+		}
+	}()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	w1 := httptest.NewRecorder()
+	w2 := httptest.NewRecorder()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		r := httptest.NewRequestWithContext(ctx1, http.MethodGet, "/avatar/"+testHash+"?s=64", nil)
+		avatarHandler(w1, r)
+	})
+	time.Sleep(waitStepMs * time.Millisecond)
+	wg.Go(func() {
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash+"?s=64", nil)
+		avatarHandler(w2, r)
+	})
+
+	time.Sleep(waitStepMs * time.Millisecond)
+	cancel1()
+	time.Sleep(waitStepMs * time.Millisecond)
+
+	for range maxConcurrentRenders {
+		<-renderSem
+	}
+	released = true
+	wg.Wait()
+
+	if w1.Code != http.StatusServiceUnavailable {
+		t.Errorf("Expected canceled client to get 503, got %d", w1.Code)
+	}
+
+	if w2.Code != http.StatusOK || w2.Header().Get(contentType) != mimePng {
+		t.Errorf("Expected peer client to succeed with PNG, got code=%d ct=%q",
+			w2.Code, w2.Header().Get(contentType))
 	}
 }
