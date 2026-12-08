@@ -542,22 +542,18 @@ func refreshStaleLDAPEntry(snap *ldapSnapshot, h string, av avatar) (avatar, boo
 	return refreshed, ok && len(refreshed.Image) > 0
 }
 
-func lookupLDAPAvatar(h string) (avatar, bool, bool) {
+func lookupLDAPAvatar(h string) (avatar, bool) {
 	snap := ensureFreshLDAPSnapshot()
 	if snap == nil {
-		return avatar{}, false, false
+		return avatar{}, false
 	}
 
-	if av, ok := snap.entries[h]; ok && len(av.Image) > 0 {
-		refreshed, found := refreshStaleLDAPEntry(snap, h, av)
-		if found {
-			return refreshed, true, false
-		}
+	av, ok := snap.entries[h]
+	if !ok || len(av.Image) == 0 {
+		return avatar{}, false
 	}
 
-	_, knownNoPhoto := snap.knownNoPhoto[h]
-
-	return avatar{}, false, knownNoPhoto
+	return refreshStaleLDAPEntry(snap, h, av)
 }
 
 func cachedExtResult(cached cacheItem) extFetchResult {
@@ -653,17 +649,10 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 }
 
 func getAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
-	av, found, knownNoPhoto := lookupLDAPAvatar(cleanHash)
-	if found {
+	if av, found := lookupLDAPAvatar(cleanHash); found {
 		debugLog(cleanHash + " → cached")
 
 		return av, false
-	}
-
-	if knownNoPhoto {
-		debugLog(cleanHash + logDefault)
-
-		return avatar{Image: defaultAvatar}, true
 	}
 
 	return fetchExternalAvatar(ctx, cleanHash)

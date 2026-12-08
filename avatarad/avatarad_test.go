@@ -1365,7 +1365,7 @@ func TestGravatarRedirectAndValidation(t *testing.T) {
 	}
 }
 
-func TestLDAPNormalizationAndNoPhotoPrivacy(t *testing.T) {
+func TestLDAPNormalizationAndGravatarFallback(t *testing.T) {
 	const (
 		eveMD5   = "38ff3520bdcc16a3bbe247f78a8e1610"
 		walleMD5 = "a36eb7417b597b02acd447bb4b127a88"
@@ -1406,8 +1406,8 @@ func TestLDAPNormalizationAndNoPhotoPrivacy(t *testing.T) {
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+walleMD5, nil)
 	avatarHandler(w, r)
 
-	if w.Code != http.StatusOK || gravatarHits.Load() != 0 {
-		t.Errorf("Expected LDAP user without photo not to leak to Gravatar: code=%d hits=%d",
+	if w.Code != http.StatusOK || gravatarHits.Load() != 1 {
+		t.Errorf("Expected LDAP user without photo to fall back to Gravatar: code=%d hits=%d",
 			w.Code, gravatarHits.Load())
 	}
 }

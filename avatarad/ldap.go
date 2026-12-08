@@ -236,31 +236,25 @@ func storeLDAPEntry(next map[string]avatar, hash string, img []byte, now time.Ti
 	}
 }
 
-func indexLDAPEntry(
-	entry *ldap.Entry,
-	next map[string]avatar,
-	knownNoPhoto map[string]struct{},
-	now time.Time,
-) {
+func indexLDAPEntry(entry *ldap.Entry, next map[string]avatar, now time.Time) {
 	mails := entry.GetAttributeValues(cfg.LdapEmailAttr)
 	if len(mails) == 0 {
 		return
 	}
 
 	av := entry.GetRawAttributeValue(cfg.LdapAvatarAttr)
+	if len(av) == 0 {
+		return
+	}
+
 	if len(av) > maxLDAPAvatarBytes {
 		fmt.Fprintf(os.Stderr, "Skipping oversized LDAP avatar (%d bytes) for %s\n", len(av), entry.DN)
-		av = nil
+
+		return
 	}
 
 	for _, rawMail := range mails {
 		for _, h := range indexMailHashes(rawMail, cfg.AllowMD5) {
-			if len(av) == 0 {
-				knownNoPhoto[h] = struct{}{}
-
-				continue
-			}
-
 			storeLDAPEntry(next, h, av, now)
 		}
 	}
@@ -288,16 +282,14 @@ func fillHash() error {
 	now := time.Now()
 	prev := ldapCache.Load()
 	next := make(map[string]avatar, len(entries)*hashesPerEntry)
-	knownNoPhoto := make(map[string]struct{})
 
 	for _, entry := range entries {
-		indexLDAPEntry(entry, next, knownNoPhoto, now)
+		indexLDAPEntry(entry, next, now)
 	}
 
 	ldapCache.Store(&ldapSnapshot{
-		entries:      next,
-		knownNoPhoto: knownNoPhoto,
-		updatedAt:    now,
+		entries:   next,
+		updatedAt: now,
 	})
 	invalidateLDAPRenderCache(prev, next)
 
