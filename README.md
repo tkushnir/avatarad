@@ -16,15 +16,18 @@ Gravatar URL format (`/avatar/<hash>`) is compatible with the service:
 
 ## usage (docker)
 
-Simple way to use the `avatarad` service is to run the docker command:
+Simple way to use the `avatarad` service is to put credentials into a restricted env file (`chmod 600 avatarad.env`) using a dedicated read-only LDAP bind account and run the docker command:
 
 ```shell
 docker run --rm \
+    --read-only \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges \
+    --env-file ./avatarad.env \
     -e LDAP_SERVER_FQDN=ldap.example.org \
-    -e LDAP_BIND_USER=cn=admin,dc=example,dc=org \
-    -e LDAP_BIND_PASSWORD=S3cr3t \
+    -e LDAP_BIND_USER=cn=avatarad-ro,dc=example,dc=org \
     -e LDAP_USER_BASE=ou=users,dc=example,dc=org \
-    -p 8080:8080 \
+    -p 127.0.0.1:8080:8080 \
     timophey73/avatarad
 ```
 
@@ -32,13 +35,16 @@ If your LDAP server uses a certificate issued by a private/internal CA (certific
 
 ```shell
 docker run --rm \
+    --read-only \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges \
     -v /path/to/ca.crt:/ca.crt:ro \
+    --env-file ./avatarad.env \
     -e LDAP_SSL_CACERT_FILE=/ca.crt \
     -e LDAP_SERVER_FQDN=ldap.example.org \
-    -e LDAP_BIND_USER=cn=admin,dc=example,dc=org \
-    -e LDAP_BIND_PASSWORD=S3cr3t \
+    -e LDAP_BIND_USER=cn=avatarad-ro,dc=example,dc=org \
     -e LDAP_USER_BASE=ou=users,dc=example,dc=org \
-    -p 8080:8080 \
+    -p 127.0.0.1:8080:8080 \
     timophey73/avatarad
 ```
 
@@ -49,12 +55,18 @@ services:
   server:
     image: timophey73/avatarad
     restart: always
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-    - 8080:8080
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - ./avatarad.env # contains LDAP_BIND_PASSWORD=... (chmod 600)
     environment:
       LDAP_SERVER_FQDN: ldap.example.org
-      LDAP_BIND_USER: cn=admin,dc=example,dc=org
-      LDAP_BIND_PASSWORD: S3cr3t
+      LDAP_BIND_USER: cn=avatarad-ro,dc=example,dc=org
       LDAP_USER_BASE: ou=users,dc=example,dc=org
 ```
 
@@ -113,3 +125,10 @@ Currently the `avatarad` service is configured through environment variables. No
   4. If Gravatar is disabled (`GRAVATAR_ENABLED=false`) or does not have an avatar for the hash, the built-in default avatar is used.
 - **In-memory cache, 30-minute TTL & HTTP caching:** Source avatars (from LDAP, Gravatar, and negative-cached default avatars) and rendered `(hash, size)` responses are cached **in memory only** (never written to disk) in bounded LRU structures with a **30-minute TTL**. Responses include `ETag` and `Cache-Control: public, max-age=1800` headers and support `If-None-Match` (`304 Not Modified`) as well as `GET` and `HEAD` requests.
 - **Image formats:** Only **JPEG** and **PNG** images are supported (other formats such as GIF or WebP will fail decoding). An extension in the request URL (such as `.jpg` or `.png`) does not convert the image format — the response `Content-Type` (`image/jpeg` or `image/png`) always matches the source image format.
+
+## security recommendations
+
+- **Least-privilege LDAP account:** Use a dedicated read-only service DN with read access restricted solely to `LDAP_EMAIL_ATTRIBUTE` and `LDAP_AVATAR_ATTRIBUTE` under `LDAP_USER_BASE` (never use an LDAP admin DN).
+- **Secret handling:** Provide `LDAP_BIND_PASSWORD` via a `0600` `--env-file` or orchestrator secret mechanism rather than passing `-e LDAP_BIND_PASSWORD=...` on the command line or committing passwords to compose files.
+- **Network exposure & user enumeration:** Gravatar-compatible `/avatar/<hash>` endpoints are unauthenticated by design. Expose `avatarad` only on an internal network or behind a TLS-terminating reverse proxy with rate limiting (binding to `127.0.0.1:8080` when co-located with a proxy).
+- **Container hardening:** The image runs as an unprivileged user (`avatarad`, UID `10001`) with `ca-certificates` installed and requires no writable filesystem — run with `--read-only`, `--cap-drop=ALL`, and `--security-opt=no-new-privileges`.
