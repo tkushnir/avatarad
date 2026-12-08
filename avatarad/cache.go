@@ -48,8 +48,9 @@ type shardedCache struct {
 }
 
 type ldapSnapshot struct {
-	entries   map[string]avatar
-	updatedAt time.Time
+	entries      map[string]avatar
+	knownNoPhoto map[string]struct{}
+	updatedAt    time.Time
 }
 
 const (

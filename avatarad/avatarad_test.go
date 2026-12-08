@@ -41,6 +41,8 @@ type Conf struct {
 
 const (
 	ldapPort = "389"
+	mimeJpeg = "image/jpeg"
+	mimePng  = "image/png"
 	strJpeg  = "jpeg"
 	strPng   = "png"
 )
@@ -134,7 +136,9 @@ func TestHandleAvatar(t *testing.T) {
 	_ = env.Parse(&cfg)
 
 	resetCaches()
-	fillHash()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
@@ -166,7 +170,9 @@ func TestHandleAvatarEve(t *testing.T) {
 	_ = env.Parse(&cfg)
 
 	resetCaches()
-	fillHash()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
@@ -231,7 +237,9 @@ func TestHandleAvatarEveInvalidate(t *testing.T) {
 	_ = env.Parse(&cfg)
 
 	resetCaches()
-	fillHash()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
 
 	snap := ldapCache.Load()
 	cloned := maps.Clone(snap.entries)
@@ -286,7 +294,9 @@ func TestHandleAvatarGitea(t *testing.T) {
 	_ = env.Parse(&cfg)
 
 	resetCaches()
-	fillHash()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+m, nil)
@@ -340,7 +350,9 @@ func TestHandleAvatarGiteaPNG(t *testing.T) {
 	_ = env.Parse(&cfg)
 
 	resetCaches()
-	fillHash()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+m, nil)
@@ -382,7 +394,9 @@ func TestHandleAvatarGiteaNotFound(t *testing.T) {
 	_ = env.Parse(&cfg)
 
 	resetCaches()
-	fillHash()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
@@ -872,7 +886,8 @@ func TestLDAPSnapshotInvalidationAndHelpers(t *testing.T) {
 	})
 
 	next := make(map[string]avatar)
-	storeLDAPEntry(next, prev, hash, []byte("new"), now)
+	storeLDAPEntry(next, hash, []byte("new"), now)
+	invalidateLDAPRenderCache(prev, next)
 	if _, ok := renderCache.get(cacheKey{hash: hash, size: defaultAvatarSize}, now); ok {
 		t.Errorf("Expected renderCache entry to be invalidated when LDAP image changes")
 	}
@@ -951,7 +966,9 @@ func TestPrepareCertsNoSSL(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	prepareCerts()
+	if err := prepareCerts(); err != nil {
+		t.Errorf("Unexpected prepareCerts error when SSL/TLS disabled: %v", err)
+	}
 }
 
 func TestPanicIf(t *testing.T) {
@@ -1033,7 +1050,9 @@ func TestCACertNoFile(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	prepareCerts()
+	if err := prepareCerts(); err == nil {
+		t.Errorf("Expected error when LDAP_SSL_CACERT_FILE does not exist")
+	}
 }
 
 func TestCACertDevNull(t *testing.T) {
@@ -1046,7 +1065,9 @@ func TestCACertDevNull(t *testing.T) {
 
 	_ = env.Parse(&cfg)
 
-	prepareCerts()
+	if err := prepareCerts(); err == nil {
+		t.Errorf("Expected error when LDAP_SSL_CACERT_FILE has no valid PEM")
+	}
 }
 
 func TestMainNoSSL(t *testing.T) {
@@ -1088,7 +1109,7 @@ func TestMainUseTLS(t *testing.T) {
 		}
 	}()
 
-	t.Setenv("LDAP_SSL_CACERT_FILE", "/dev/null")
+	t.Setenv("LDAP_SSL_CACERT_FILE", "../certs/Certificate_Authority_cert.pem")
 	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
 	t.Setenv("LDAP_PORT", ldapPort)
 	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
@@ -1294,5 +1315,199 @@ func TestRenderConcurrencyLimit(t *testing.T) {
 
 	if w.Code != http.StatusServiceUnavailable {
 		t.Errorf("Expected 503 when render queue is busy and context canceled, got %d", w.Code)
+	}
+}
+
+func TestGravatarRedirectAndValidation(t *testing.T) {
+	const testHash = "b3ba9ac9a9461847e97fa0c39b4ba531"
+
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set(contentType, mimeJpeg)
+		_, _ = w.Write(defaultAvatar)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/"+testHash, http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(contentType, "text/html")
+		_, _ = io.WriteString(w, "<html>not an image</html>")
+	}))
+	defer htmlSrv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_URL", redirectSrv.URL)
+	_ = env.Parse(&cfg)
+
+	if _, ok := fetchGravatar(context.Background(), testHash); ok {
+		t.Errorf("Expected Gravatar redirect to be blocked")
+	}
+
+	if targetHits.Load() != 0 {
+		t.Errorf("Expected redirect target not to be contacted")
+	}
+
+	cfg.GravatarURL = htmlSrv.URL
+	if _, ok := fetchGravatar(context.Background(), testHash); ok {
+		t.Errorf("Expected non-image Gravatar response to be rejected")
+	}
+
+	if _, err := validateGravatarURL("file:///etc/passwd"); err == nil {
+		t.Errorf("Expected file:// GRAVATAR_URL to be rejected")
+	}
+}
+
+func TestLDAPNormalizationAndNoPhotoPrivacy(t *testing.T) {
+	const (
+		eveMD5   = "38ff3520bdcc16a3bbe247f78a8e1610"
+		walleMD5 = "a36eb7417b597b02acd447bb4b127a88"
+	)
+
+	both := indexMailHashes("  Eve@PixarStudios.COM  ", true)
+	if len(both) != hashesPerEntry || both[0] != eveMD5 {
+		t.Fatalf("Expected normalized MD5+SHA256 hashes, got %v", both)
+	}
+
+	shaOnly := indexMailHashes("Eve@PixarStudios.COM", false)
+	if len(shaOnly) != 1 || len(shaOnly[0]) != sha256HexLen {
+		t.Fatalf("Expected SHA256-only hash when allowMD5=false, got %v", shaOnly)
+	}
+
+	var gravatarHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gravatarHits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	if err := fillHash(); err != nil {
+		t.Fatalf("fillHash failed: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+walleMD5, nil)
+	avatarHandler(w, r)
+
+	if w.Code != http.StatusOK || gravatarHits.Load() != 0 {
+		t.Errorf("Expected LDAP user without photo not to leak to Gravatar: code=%d hits=%d",
+			w.Code, gravatarHits.Load())
+	}
+}
+
+func TestCorruptAvatarFallbackAndSecurityHeaders(t *testing.T) {
+	const badHash = "66666666666666666666666666666666"
+
+	seedCachedTestHash(t, badHash, []byte("not-a-valid-image"))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+badHash, nil)
+	avatarHandler(w, r)
+
+	if w.Code != http.StatusOK || w.Body.Len() == 0 {
+		t.Fatalf("Expected fallback JPEG instead of empty 200 OK, got code=%d len=%d", w.Code, w.Body.Len())
+	}
+
+	if w.Header().Get(contentTypeOptionsHeader) != contentTypeOptionsValue {
+		t.Errorf("Missing X-Content-Type-Options: nosniff header")
+	}
+
+	if w.Header().Get(cspHeader) != cspValue {
+		t.Errorf("Missing Content-Security-Policy header")
+	}
+
+	if w.Header().Get("X-XSS-Protection") != "" {
+		t.Errorf("Expected deprecated X-XSS-Protection header to be omitted")
+	}
+}
+
+func TestEndpointMethodsAndFeatureFlags(t *testing.T) {
+	const eveMD5 = "38ff3520bdcc16a3bbe247f78a8e1610"
+
+	wPostH := httptest.NewRecorder()
+	rPostH := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/healthz", nil)
+	healthzHandler(wPostH, rPostH)
+	if wPostH.Code != http.StatusMethodNotAllowed {
+		t.Errorf("Expected 405 for POST /healthz, got %d", wPostH.Code)
+	}
+
+	wPostV := httptest.NewRecorder()
+	rPostV := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/version", nil)
+	versionHandler(wPostV, rPostV)
+	if wPostV.Code != http.StatusMethodNotAllowed {
+		t.Errorf("Expected 405 for POST /version, got %d", wPostV.Code)
+	}
+
+	prevVer := cfg.VersionEndpointEnabled
+	cfg.VersionEndpointEnabled = false
+	defer func() { cfg.VersionEndpointEnabled = prevVer }()
+
+	wDisV := httptest.NewRecorder()
+	rDisV := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/version", nil)
+	versionHandler(wDisV, rDisV)
+	if wDisV.Code != http.StatusNotFound {
+		t.Errorf("Expected 404 when VERSION_ENDPOINT_ENABLED=false, got %d", wDisV.Code)
+	}
+
+	prevMD5 := cfg.AllowMD5
+	cfg.AllowMD5 = false
+	defer func() { cfg.AllowMD5 = prevMD5 }()
+
+	if got := normalizeRequestHash("/avatar/" + eveMD5); got != defaultCacheHash {
+		t.Errorf("Expected MD5 hash to map to default when ALLOW_MD5=false, got %q", got)
+	}
+}
+
+func TestStaleWhileRevalidateOnLDAPFailure(t *testing.T) {
+	const (
+		testHash   = "77777777777777777777777777777777"
+		staleHours = 2
+	)
+
+	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
+	t.Setenv("LDAP_PORT", "1")
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("LDAP_SSL", "false")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	staleTime := time.Now().Add(-staleHours * time.Hour)
+	ldapCache.Store(&ldapSnapshot{
+		entries: map[string]avatar{
+			testHash: {Image: makeSmallTestPNG(t), LastUpdate: staleTime},
+		},
+		updatedAt: staleTime,
+	})
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash, nil)
+	avatarHandler(w, r)
+
+	if w.Code != http.StatusOK || w.Header().Get(contentType) != mimePng {
+		t.Errorf("Expected stale LDAP PNG to be served on refresh failure, got code=%d ct=%q",
+			w.Code, w.Header().Get(contentType))
+	}
+
+	if lastLDAPFailNano.Load() == 0 {
+		t.Errorf("Expected lastLDAPFailNano to be recorded after failed LDAP refresh")
 	}
 }

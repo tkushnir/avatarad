@@ -95,9 +95,12 @@ Currently the `avatarad` service is configured through environment variables. No
 - `LDAP_USER_BASE` (**required**) – LDAP subtree holding user accounts (e.g. `ou=People,dc=example,dc=org`)
 - `LDAP_USER_FILTER` (optional, default: `(objectclass=inetOrgPerson)`) – filter users accounts
 - `LDAP_AVATAR_ATTRIBUTE` (optional, default: `jpegPhoto`) – user avatar binary attribute (must contain JPEG or PNG image data)
-- `LDAP_EMAIL_ATTRIBUTE` (optional, default: `mail`) – user E-mail attribute (hashed as stored in LDAP, without case or whitespace normalization)
-- `GRAVATAR_ENABLED` (optional, default: `false`) – whether to try fetching avatars from Gravatar service when not found in LDAP
-- `GRAVATAR_URL` (optional, default: `https://secure.gravatar.com/avatar`) – base URL for Gravatar service
+- `LDAP_EMAIL_ATTRIBUTE` (optional, default: `mail`) – user E-mail attribute (multi-valued supported; trimmed and lowercased before hashing per Gravatar specification)
+- `GRAVATAR_ENABLED` (optional, default: `false`) – whether to try fetching avatars from Gravatar service when not found in LDAP (known LDAP users without a photo are never forwarded to Gravatar)
+- `GRAVATAR_URL` (optional, default: `https://secure.gravatar.com/avatar`) – base URL for Gravatar service (`http://` or `https://`; redirects are disabled)
+- `LISTEN_ADDR` (optional, default: `:8080`) – HTTP listen address (e.g. `127.0.0.1:8080`)
+- `ALLOW_MD5` (optional, default: `true`) – whether legacy MD5 e-mail hashes are accepted (set to `false` to enforce SHA-256 only)
+- `VERSION_ENDPOINT_ENABLED` (optional, default: `true`) – whether `/version` endpoint is enabled (set to `false` to return `404`)
 - `DEBUG` (optional, default: `false`) – enable verbose per-request cache trace logging to `stderr`
 
 ## how it works
