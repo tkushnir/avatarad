@@ -6,7 +6,7 @@ when:
         - '**/*.md'
 
 variables:
-  - &prg_version "0.4.0"
+  - &prg_version "0.5.0"
   - &ldap_env
     LDAP_LOG_LEVEL: "0"
     LDAP_ORGANISATION: "Example Org."

@@ -1,8 +1,7 @@
 # avatarad
 Gravatar-like LDAP avatar proxy service
 
-[![Build Status](https://woodpecker.timophey73.info/api/badges/2/status.svg?branch=main)](https://woodpecker.timophey73.info/repos/2)
-[![Go Report Card](https://goreportcard.com/badge/github.com/tkushnir/avatarad)](https://goreportcard.com/report/github.com/tkushnir/avatarad)
+[![Build Status](https://woodpecker.timophey73.info/api/badges/2/status.svg)](https://woodpecker.timophey73.info/repos/2)
 
 Sources can be found at https://github.com/tkushnir/avatarad
 
@@ -78,7 +77,7 @@ OK
 version:
 ```
 # curl -fsS http://192.168.1.1:8080/version
-{"version":"0.4.0.15"}
+{"version":"0.5.0.13"}
 ```
 
 ## available options
