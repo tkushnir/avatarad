@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -668,8 +671,8 @@ func TestResizeAvatarPalettedPNG(t *testing.T) {
 func TestShardedCacheLRUEvictionAndExpiry(t *testing.T) {
 	const (
 		maxEntries = 16
-		maxBytes   = 64
-		maxItem    = 8
+		maxBytes   = 256
+		maxItem    = 16
 		ttlSec     = 10
 	)
 
@@ -682,6 +685,13 @@ func TestShardedCacheLRUEvictionAndExpiry(t *testing.T) {
 	cache.set(bigKey, cacheItem{data: make([]byte, maxItem+1), expiresAt: exp})
 	if _, ok := cache.get(bigKey, now); ok {
 		t.Errorf("Expected oversized item to be skipped")
+	}
+
+	// Key exceeding maxItemSize should also be skipped
+	longHashKey := cacheKey{hash: strings.Repeat("a", maxItem+1), size: defaultAvatarSize}
+	cache.set(longHashKey, cacheItem{data: []byte("x"), expiresAt: exp})
+	if _, ok := cache.get(longHashKey, now); ok {
+		t.Errorf("Expected item with oversized key hash to be skipped")
 	}
 
 	// Update existing item and deleteByHash
@@ -1088,4 +1098,201 @@ func TestMainUseTLS(t *testing.T) {
 	t.Setenv("LDAP_TLS", "true")
 
 	main()
+}
+
+func makePNGHeaderBomb(width, height uint32) []byte {
+	const (
+		ihdrDataLen  = 13
+		ihdrTotalLen = 33
+		ihdrBitDepth = 8
+		ihdrRGBColor = 2
+		pngSigLen    = 8
+		chunkLenOff  = 8
+		chunkTypeOff = 12
+		widthOff     = 16
+		heightOff    = 20
+		depthOff     = 24
+		colorOff     = 25
+		crcOff       = 29
+	)
+
+	buf := make([]byte, ihdrTotalLen)
+	copy(buf[:pngSigLen], "\x89PNG\r\n\x1a\n")
+	binary.BigEndian.PutUint32(buf[chunkLenOff:chunkTypeOff], ihdrDataLen)
+	copy(buf[chunkTypeOff:widthOff], "IHDR")
+	binary.BigEndian.PutUint32(buf[widthOff:heightOff], width)
+	binary.BigEndian.PutUint32(buf[heightOff:depthOff], height)
+	buf[depthOff] = ihdrBitDepth
+	buf[colorOff] = ihdrRGBColor
+	crc := crc32.ChecksumIEEE(buf[chunkTypeOff:crcOff])
+	binary.BigEndian.PutUint32(buf[crcOff:], crc)
+
+	return buf
+}
+
+func TestDecodeAvatarLimits(t *testing.T) {
+	const (
+		bombDim  = 5000
+		validDim = 100
+	)
+
+	if err := validateAvatarDimensions(0, validDim); err == nil {
+		t.Errorf("Expected non-positive width to fail validation")
+	}
+
+	if err := validateAvatarDimensions(validDim, 0); err == nil {
+		t.Errorf("Expected non-positive height to fail validation")
+	}
+
+	if err := validateAvatarDimensions(bombDim, validDim); err == nil {
+		t.Errorf("Expected oversized width to fail validation")
+	}
+
+	if _, _, err := decodeAvatar(makePNGHeaderBomb(bombDim, bombDim)); err == nil {
+		t.Errorf("Expected decompression bomb PNG header to be rejected")
+	}
+
+	if _, err := encodeAvatar(image.NewRGBA(image.Rect(0, 0, 1, 1)), "gif"); err == nil {
+		t.Errorf("Expected unsupported image format to return an error")
+	}
+}
+
+func TestResizeAvatarExtremeAspectRatio(t *testing.T) {
+	const tallHeight = 4000
+
+	tall := image.NewRGBA(image.Rect(0, 0, 1, tallHeight))
+	scaled := resizeAvatar(tall, maxAvatarSize)
+
+	if scaled.Bounds().Dx() > maxAvatarSize || scaled.Bounds().Dy() > maxAvatarSize {
+		t.Errorf("Expected resized bounds <= %d, got %dx%d",
+			maxAvatarSize, scaled.Bounds().Dx(), scaled.Bounds().Dy())
+	}
+
+	if scaled.Bounds().Dy() != maxAvatarSize {
+		t.Errorf("Expected clamped height %d, got %d", maxAvatarSize, scaled.Bounds().Dy())
+	}
+}
+
+func TestFetchGravatarOversizedBody(t *testing.T) {
+	const testHash = "b3ba9ac9a9461847e97fa0c39b4ba531"
+
+	oversized := make([]byte, maxRawAvatarBytes+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(contentType, "image/jpeg")
+		_, _ = w.Write(oversized)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+
+	if _, ok := fetchGravatar(context.Background(), testHash); ok {
+		t.Errorf("Expected oversized Gravatar response to be rejected")
+	}
+}
+
+func TestInvalidHashNoCachePollution(t *testing.T) {
+	const longHashLen = 256
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_ENABLED", "false")
+	t.Setenv("DEBUG", "true")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: time.Now()})
+
+	longInvalid := strings.Repeat("z", longHashLen)
+	for _, rawPath := range []string{"/avatar/bad%0a%0dinjected", "/avatar/" + longInvalid} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, rawPath, nil)
+		avatarHandler(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("Want 200 for %q, got %d", rawPath, w.Code)
+		}
+	}
+
+	now := time.Now()
+	if _, ok := renderCache.get(cacheKey{hash: longInvalid, size: defaultAvatarSize}, now); ok {
+		t.Errorf("Expected invalid hash not to be stored in renderCache")
+	}
+
+	if _, ok := renderCache.get(cacheKey{hash: defaultCacheHash, size: defaultAvatarSize}, now); !ok {
+		t.Errorf("Expected default avatar to be cached under canonical key")
+	}
+
+	if svc := newService(); svc.httpServer.MaxHeaderBytes != defaultMaxHeaderSize {
+		t.Errorf("Expected MaxHeaderBytes=%d, got %d", defaultMaxHeaderSize, svc.httpServer.MaxHeaderBytes)
+	}
+}
+
+func TestUppercaseHashMatchesLDAP(t *testing.T) {
+	const (
+		lowerHash = "38ff3520bdcc16a3bbe247f78a8e1610"
+		upperHash = "38FF3520BDCC16A3BBE247F78A8E1610"
+	)
+
+	var gravatarHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gravatarHits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+
+	seedCachedTestHash(t, lowerHash, makeSmallTestPNG(t))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+upperHash, nil)
+	avatarHandler(w, r)
+
+	if w.Code != http.StatusOK || w.Header().Get(contentType) != "image/png" {
+		t.Errorf("Expected LDAP PNG avatar for uppercase hash, got code=%d ct=%q",
+			w.Code, w.Header().Get(contentType))
+	}
+
+	if hits := gravatarHits.Load(); hits != 0 {
+		t.Errorf("Expected 0 Gravatar hits for uppercase LDAP hash, got %d", hits)
+	}
+}
+
+func TestRenderConcurrencyLimit(t *testing.T) {
+	const hash = "55555555555555555555555555555555"
+
+	seedCachedTestHash(t, hash, makeSmallTestPNG(t))
+
+	for range maxConcurrentRenders {
+		renderSem <- struct{}{}
+	}
+	defer func() {
+		for range maxConcurrentRenders {
+			<-renderSem
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/avatar/"+hash+"?s=64", nil)
+	avatarHandler(w, r)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("Expected 503 when render queue is busy and context canceled, got %d", w.Code)
+	}
 }

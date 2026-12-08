@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"hash/maphash"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,7 @@ type cacheItem struct {
 	etag        string
 	updatedAt   time.Time
 	expiresAt   time.Time
+	isDefault   bool
 }
 
 type lruNode struct {
@@ -40,6 +43,7 @@ type cacheShard struct {
 }
 
 type shardedCache struct {
+	seed   maphash.Seed
 	shards [numCacheShards]cacheShard
 }
 
@@ -51,8 +55,7 @@ type ldapSnapshot struct {
 const (
 	numCacheShards         = 16
 	shardMask              = numCacheShards - 1
-	fnvOffset32            = 2166136261
-	fnvPrime32             = 16777619
+	sizeBytesLen           = 4
 	kibibyte               = 1024
 	mebibyte               = 1024 * kibibyte
 	defaultCacheMaxEntries = 4096
@@ -60,17 +63,15 @@ const (
 	defaultMaxItemBytes    = 4 * mebibyte
 	rawAvatarKeySize       = -1
 	etagPrefixBytes        = 16
-	shiftByte1             = 8
-	shiftByte2             = 16
-	shiftByte3             = 24
-	byteMask               = 0xff
 )
 
 func newShardedCache(maxEntries, maxBytes, maxItemBytes int) *shardedCache {
 	entriesPerShard := max(1, maxEntries/numCacheShards)
 	bytesPerShard := max(1, maxBytes/numCacheShards)
 
-	c := &shardedCache{}
+	c := &shardedCache{
+		seed: maphash.MakeSeed(),
+	}
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.items = make(map[cacheKey]*lruNode)
@@ -85,23 +86,15 @@ func newShardedCache(maxEntries, maxBytes, maxItemBytes int) *shardedCache {
 }
 
 func (c *shardedCache) shardFor(key cacheKey) *cacheShard {
-	var h uint32 = fnvOffset32
-	for i := range len(key.hash) {
-		h ^= uint32(key.hash[i])
-		h *= fnvPrime32
-	}
+	var h maphash.Hash
+	h.SetSeed(c.seed)
+	_, _ = h.WriteString(key.hash)
 
-	uSize := uint32(key.size) // #nosec G115
-	h ^= uSize & byteMask
-	h *= fnvPrime32
-	h ^= (uSize >> shiftByte1) & byteMask
-	h *= fnvPrime32
-	h ^= (uSize >> shiftByte2) & byteMask
-	h *= fnvPrime32
-	h ^= (uSize >> shiftByte3) & byteMask
-	h *= fnvPrime32
+	var sizeBuf [sizeBytesLen]byte
+	binary.LittleEndian.PutUint32(sizeBuf[:], uint32(key.size)) // #nosec G115
+	_, _ = h.Write(sizeBuf[:])
 
-	return &c.shards[h&shardMask]
+	return &c.shards[h.Sum64()&shardMask]
 }
 
 func (c *shardedCache) get(key cacheKey, now time.Time) (cacheItem, bool) {
@@ -141,7 +134,7 @@ func (s *cacheShard) pushFront(n *lruNode) {
 func (s *cacheShard) removeNode(n *lruNode) {
 	s.unlink(n)
 	delete(s.items, n.key)
-	s.curBytes -= len(n.item.data)
+	s.curBytes -= entryBytes(n.key, n.item)
 }
 
 func (s *cacheShard) get(key cacheKey, now time.Time) (cacheItem, bool) {
@@ -166,8 +159,8 @@ func (s *cacheShard) get(key cacheKey, now time.Time) (cacheItem, bool) {
 }
 
 func (s *cacheShard) set(key cacheKey, item cacheItem) {
-	itemSize := len(item.data)
-	if itemSize > s.maxItemSize {
+	itemSize := entryBytes(key, item)
+	if itemSize > s.maxItemSize || itemSize > s.maxBytes {
 		return
 	}
 
@@ -175,7 +168,7 @@ func (s *cacheShard) set(key cacheKey, item cacheItem) {
 	defer s.mu.Unlock()
 
 	if existing, ok := s.items[key]; ok {
-		s.curBytes += itemSize - len(existing.item.data)
+		s.curBytes += itemSize - entryBytes(existing.key, existing.item)
 		existing.item = item
 		s.unlink(existing)
 		s.pushFront(existing)
@@ -210,6 +203,10 @@ func (s *cacheShard) clear() {
 	s.root.next = &s.root
 	s.root.prev = &s.root
 	s.curBytes = 0
+}
+
+func entryBytes(key cacheKey, item cacheItem) int {
+	return len(key.hash) + len(item.data) + len(item.contentType) + len(item.contentLen) + len(item.etag)
 }
 
 func computeETag(data []byte) string {
