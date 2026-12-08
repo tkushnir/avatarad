@@ -2,6 +2,10 @@
 Gravatar-like LDAP avatar proxy service
 
 [![Build Status](https://woodpecker.timophey73.info/api/badges/2/status.svg)](https://woodpecker.timophey73.info/repos/2)
+[![Go Reference](https://pkg.go.dev/badge/github.com/tkushnir/avatarad.svg)](https://pkg.go.dev/github.com/tkushnir/avatarad)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/tkushnir/avatarad)](https://github.com/tkushnir/avatarad/blob/main/go.mod)
+[![License](https://img.shields.io/github/license/tkushnir/avatarad)](https://github.com/tkushnir/avatarad/blob/main/LICENSE)
+[![Docker Image Size](https://img.shields.io/docker/image-size/timophey73/avatarad/latest)](https://hub.docker.com/r/timophey73/avatarad)
 
 Sources can be found at https://github.com/tkushnir/avatarad
 
