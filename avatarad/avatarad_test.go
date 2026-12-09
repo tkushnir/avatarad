@@ -12,6 +12,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -54,10 +55,7 @@ const (
 	strPng   = "png"
 )
 
-var (
-	errTestErrorMsg = errors.New("test error message")
-	errTestWrite    = errors.New("simulated response write error")
-)
+var errTestWrite = errors.New("simulated response write error")
 
 var conf Conf
 
@@ -979,28 +977,148 @@ func TestPrepareCertsNoSSL(t *testing.T) {
 	}
 }
 
-func TestPanicIf(t *testing.T) {
-	err := errTestErrorMsg
+func stubExitFunc(t *testing.T) *int {
+	t.Helper()
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Errorf("The code did not panic")
-		}
-	}()
+	prevExit := exitFunc
+	code := 0
+	exitFunc = func(c int) {
+		code = c
+	}
+	t.Cleanup(func() {
+		exitFunc = prevExit
+	})
 
-	panicIf(err)
+	return &code
 }
 
-func TestPanicIfWhat(t *testing.T) {
-	err := errTestErrorMsg
+func TestParseLogLevel(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		debug   bool
+		want    slog.Level
+		wantErr bool
+	}{
+		{name: "default info", raw: "", debug: false, want: slog.LevelInfo},
+		{name: "debug fallback", raw: "", debug: true, want: slog.LevelDebug},
+		{name: "explicit debug", raw: "debug", debug: false, want: slog.LevelDebug},
+		{name: "explicit info overrides debug", raw: "INFO", debug: true, want: slog.LevelInfo},
+		{name: "warn", raw: "warn", debug: false, want: slog.LevelWarn},
+		{name: "warning alias", raw: "warning", debug: false, want: slog.LevelWarn},
+		{name: "error", raw: "error", debug: false, want: slog.LevelError},
+		{name: "invalid", raw: "trace", debug: false, wantErr: true},
+	}
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Errorf("The code did not panic")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseLogLevel(tc.raw, tc.debug)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("Expected error for raw=%q, got nil", tc.raw)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Unexpected error for raw=%q: %v", tc.raw, err)
+			}
+
+			if got != tc.want {
+				t.Errorf("Expected level %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestConfigureLoggerAndDebugLog(t *testing.T) {
+	prevLogger := appLogger.Load()
+	prevLevel := cfg.LogLevel
+	prevFormat := cfg.LogFormat
+	prevDebug := cfg.Debug
+	t.Cleanup(func() {
+		appLogger.Store(prevLogger)
+		cfg.LogLevel = prevLevel
+		cfg.LogFormat = prevFormat
+		cfg.Debug = prevDebug
+	})
+
+	var buf bytes.Buffer
+	cfg.LogLevel = ""
+	cfg.LogFormat = "json"
+	cfg.Debug = true
+	if err := configureLogger(&buf); err != nil {
+		t.Fatalf("Expected json logger config to succeed, got %v", err)
+	}
+
+	debugLog("hello-debug")
+	debugLogPair("abc", logCached)
+	if !strings.Contains(buf.String(), "hello-debug") || !strings.Contains(buf.String(), "abc"+logCached) {
+		t.Errorf("Expected debug messages in log buffer, got %q", buf.String())
+	}
+
+	buf.Reset()
+	cfg.LogLevel = "error"
+	cfg.LogFormat = "text"
+	if err := configureLogger(&buf); err != nil {
+		t.Fatalf("Expected text logger config to succeed, got %v", err)
+	}
+
+	debugLog("suppressed")
+	debugLogPair("suppressed", logCached)
+	if buf.Len() != 0 {
+		t.Errorf("Expected debug logs to be suppressed at error level, got %q", buf.String())
+	}
+
+	cfg.LogLevel = "invalid"
+	if err := configureLogger(&buf); err == nil {
+		t.Errorf("Expected error for invalid LOG_LEVEL")
+	}
+
+	cfg.LogLevel = "info"
+	cfg.LogFormat = "xml"
+	if err := configureLogger(&buf); err == nil {
+		t.Errorf("Expected error for invalid LOG_FORMAT")
+	}
+
+	appLogger.Store(nil)
+	if currentLogger() == nil {
+		t.Errorf("Expected non-nil fallback logger")
+	}
+}
+
+func TestRunMainErrors(t *testing.T) {
+	t.Run("missing config", func(t *testing.T) {
+		t.Setenv("LDAP_SERVER_FQDN", "")
+		t.Setenv("LDAP_BIND_USER", "")
+		t.Setenv("LDAP_BIND_PASSWORD", "")
+		t.Setenv("LDAP_USER_BASE", "")
+
+		if err := runMain(); err == nil {
+			t.Errorf("Expected runMain to fail on missing config")
 		}
-	}()
+	})
 
-	panicIf(err, "while testing")
+	t.Run("invalid log level", func(t *testing.T) {
+		setBaseLDAPTestEnv(t)
+		t.Setenv("LOG_LEVEL", "invalid")
+
+		if err := runMain(); err == nil {
+			t.Errorf("Expected runMain to fail on invalid LOG_LEVEL")
+		}
+	})
+
+	t.Run("invalid gravatar url", func(t *testing.T) {
+		setBaseLDAPTestEnv(t)
+		t.Setenv("LOG_LEVEL", "info")
+		t.Setenv("GRAVATAR_ENABLED", "true")
+		t.Setenv("GRAVATAR_URL", "ftp://invalid.example")
+
+		if err := runMain(); err == nil {
+			t.Errorf("Expected runMain to fail on invalid GRAVATAR_URL")
+		}
+	})
 }
 
 func TestRunService(t *testing.T) {
@@ -1071,6 +1189,7 @@ func TestMainBindError(t *testing.T) {
 		}
 	}()
 
+	exitCode := stubExitFunc(t)
 	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
 	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
 	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
@@ -1078,6 +1197,9 @@ func TestMainBindError(t *testing.T) {
 	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
 
 	main()
+	if *exitCode != exitCodeError {
+		t.Errorf("Expected exit code %d on bind error, got %d", exitCodeError, *exitCode)
+	}
 }
 
 func TestCACertNoFile(t *testing.T) {
@@ -1124,6 +1246,7 @@ func TestMainNoSSL(t *testing.T) {
 		}
 	}()
 
+	exitCode := stubExitFunc(t)
 	t.Setenv("LDAP_SSL_CACERT_FILE", "/dev/null")
 	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
 	t.Setenv("LDAP_PORT", ldapPort)
@@ -1133,6 +1256,9 @@ func TestMainNoSSL(t *testing.T) {
 	t.Setenv("LDAP_SSL", "false")
 
 	main()
+	if *exitCode != exitCodeError {
+		t.Errorf("Expected exit code %d on bind error, got %d", exitCodeError, *exitCode)
+	}
 }
 
 func TestMainUseTLS(t *testing.T) {
@@ -1149,6 +1275,7 @@ func TestMainUseTLS(t *testing.T) {
 		}
 	}()
 
+	exitCode := stubExitFunc(t)
 	t.Setenv("LDAP_SSL_CACERT_FILE", "../certs/Certificate_Authority_cert.pem")
 	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
 	t.Setenv("LDAP_PORT", ldapPort)
@@ -1159,6 +1286,9 @@ func TestMainUseTLS(t *testing.T) {
 	t.Setenv("LDAP_TLS", "true")
 
 	main()
+	if *exitCode != exitCodeError {
+		t.Errorf("Expected exit code %d on bind error, got %d", exitCodeError, *exitCode)
+	}
 }
 
 func makePNGHeaderBomb(width, height uint32) []byte {
@@ -2046,12 +2176,16 @@ func TestMainGravatarHTTPWarning(t *testing.T) {
 		}
 	}()
 
+	exitCode := stubExitFunc(t)
 	setBaseLDAPTestEnv(t)
 	t.Setenv("LDAP_VERIFY_CERT", "false")
 	t.Setenv("GRAVATAR_ENABLED", "true")
 	t.Setenv("GRAVATAR_URL", "http://127.0.0.1:8080")
 
 	main()
+	if *exitCode != exitCodeError {
+		t.Errorf("Expected exit code %d on bind error, got %d", exitCodeError, *exitCode)
+	}
 }
 
 func TestExternalCacheHitsAcrossSizes(t *testing.T) {

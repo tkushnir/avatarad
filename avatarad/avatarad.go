@@ -13,6 +13,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -50,6 +51,8 @@ type config struct {
 	AllowMD5               bool   `env:"ALLOW_MD5"                   envDefault:"true"`
 	VersionEndpointEnabled bool   `env:"VERSION_ENDPOINT_ENABLED"    envDefault:"true"`
 	Debug                  bool   `env:"DEBUG"                       envDefault:"false"`
+	LogLevel               string `env:"LOG_LEVEL"`
+	LogFormat              string `env:"LOG_FORMAT"                  envDefault:"text"`
 }
 
 type service struct {
@@ -110,6 +113,7 @@ const (
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
+	exitCodeError            = 1
 	frameOptionsHeader       = "X-Frame-Options"
 	frameOptionsValue        = "DENY"
 	healthzBody              = "OK"
@@ -119,7 +123,10 @@ const (
 	ldapRetryBackoffSec      = 30
 	logCached                = " → cached"
 	logDefault               = " → default"
+	logFormatJSON            = "json"
+	logFormatText            = "text"
 	logGravatar              = " → Gravatar"
+	logKeyError              = "error"
 	logMissGravatar          = " × Gravatar"
 	logMissLDAP              = " × LDAP"
 	maxAvatarSize            = 2048
@@ -152,6 +159,8 @@ var (
 	}
 	//go:embed media/default.jpg
 	defaultAvatar    []byte
+	appLogger        atomic.Pointer[slog.Logger]
+	exitFunc         = os.Exit
 	ldapCache        atomic.Pointer[ldapSnapshot]
 	gravatarURLCache atomic.Pointer[cachedGravatarURL]
 	lastLDAPFailNano atomic.Int64
@@ -229,16 +238,84 @@ func releaseBuffer(buf *bytes.Buffer) {
 	}
 }
 
-func debugLog(msg string) {
-	if cfg.Debug {
-		fmt.Fprintln(os.Stderr, msg)
+func currentLogger() *slog.Logger {
+	if l := appLogger.Load(); l != nil {
+		return l
+	}
+
+	return slog.Default()
+}
+
+func parseLogLevel(raw string, debug bool) (slog.Level, error) {
+	level := strings.ToLower(strings.TrimSpace(raw))
+	if level == "" {
+		if debug {
+			return slog.LevelDebug, nil
+		}
+
+		return slog.LevelInfo, nil
+	}
+
+	switch level {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case logKeyError:
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("invalid LOG_LEVEL %q: must be debug, info, warn, or error", raw)
 	}
 }
 
-func debugLogPair(prefix, suffix string) {
-	if cfg.Debug {
-		fmt.Fprintln(os.Stderr, prefix+suffix)
+func newLogger(w io.Writer, level slog.Level, rawFormat string) (*slog.Logger, error) {
+	opts := &slog.HandlerOptions{Level: level}
+
+	switch strings.ToLower(strings.TrimSpace(rawFormat)) {
+	case "", logFormatText:
+		return slog.New(slog.NewTextHandler(w, opts)), nil
+	case logFormatJSON:
+		return slog.New(slog.NewJSONHandler(w, opts)), nil
+	default:
+		return nil, fmt.Errorf("invalid LOG_FORMAT %q: must be text or json", rawFormat)
 	}
+}
+
+func configureLogger(w io.Writer) error {
+	level, err := parseLogLevel(cfg.LogLevel, cfg.Debug)
+	if err != nil {
+		return err
+	}
+
+	l, err := newLogger(w, level, cfg.LogFormat)
+	if err != nil {
+		return err
+	}
+
+	appLogger.Store(l)
+	slog.SetDefault(l)
+
+	return nil
+}
+
+func debugLog(msg string) {
+	l := currentLogger()
+	if !l.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+
+	l.Debug(msg)
+}
+
+func debugLogPair(prefix, suffix string) {
+	l := currentLogger()
+	if !l.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+
+	l.Debug(prefix + suffix)
 }
 
 func resetCaches() {
@@ -255,16 +332,6 @@ func purgeExpiredCaches(now time.Time) {
 	renderCache.purgeExpired(now)
 	extCache.purgeExpired(now)
 	extNegCache.purgeExpired(now)
-}
-
-func panicIf(err error, what ...string) {
-	if err != nil {
-		if len(what) == 0 {
-			panic(err)
-		}
-
-		panic(errors.New(err.Error() + (" " + what[0])))
-	}
 }
 
 func writeNoCacheHeaders(w http.ResponseWriter) {
@@ -370,7 +437,7 @@ func safeRefreshLDAPContext(ctx context.Context) bool {
 	minAge := refreshInterval() / periodicSkipDivisor
 	if err := doRefreshLDAP(ctx, nil, true, minAge); err != nil {
 		if ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, err)
+			currentLogger().Error("LDAP background refresh failed", logKeyError, err)
 		}
 
 		return false
@@ -493,31 +560,51 @@ func runWithContext(ctx context.Context, svc *service) error {
 	}
 }
 
-func main() {
+func runMain() error {
 	maxTime, _ = time.ParseDuration("30m")
 
-	err := env.Parse(&cfg)
-	panicIf(err, "while reading configuration")
+	if err := env.Parse(&cfg); err != nil {
+		return fmt.Errorf("reading configuration: %w", err)
+	}
+
+	if err := configureLogger(os.Stderr); err != nil {
+		return fmt.Errorf("configuring logger: %w", err)
+	}
 
 	if cfg.GravatarEnabled {
 		baseURL, urlErr := validateGravatarURL(cfg.GravatarURL)
-		panicIf(urlErr, "while validating Gravatar URL")
+		if urlErr != nil {
+			return fmt.Errorf("validating Gravatar URL: %w", urlErr)
+		}
 
 		if strings.HasPrefix(baseURL, "http://") {
-			fmt.Fprintln(os.Stderr, "WARNING: GRAVATAR_URL uses unencrypted HTTP; prefer HTTPS")
+			currentLogger().Warn("GRAVATAR_URL uses unencrypted HTTP; prefer HTTPS", "url", baseURL)
 		}
 	}
 
 	resetCaches()
-	err = fillHash()
-	panicIf(err, "while loading LDAP avatars")
+	if err := fillHash(); err != nil {
+		return fmt.Errorf("loading LDAP avatars: %w", err)
+	}
 
 	svc := newService()
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	currentLogger().Info("starting avatarad", "addr", svc.httpServer.Addr, "version", pkgVersion)
 	if err := runWithContext(sigCtx, svc); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		return err
+	}
+
+	currentLogger().Info("avatarad stopped")
+
+	return nil
+}
+
+func main() {
+	if err := runMain(); err != nil {
+		currentLogger().Error("avatarad exited with error", logKeyError, err)
+		exitFunc(exitCodeError)
 	}
 }
 
@@ -548,7 +635,7 @@ func versionHandler(w http.ResponseWriter, r *http.Request) {
 
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(versionResponse{Version: pkgVersion}); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		currentLogger().Error("failed to encode version response", logKeyError, err)
 	}
 }
 
@@ -573,7 +660,7 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := io.WriteString(w, healthzBody); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		currentLogger().Error("failed to write healthz response", logKeyError, err)
 	}
 }
 
@@ -759,7 +846,7 @@ func ensureFreshLDAPSnapshot(ctx context.Context) *ldapSnapshot {
 
 	if snap == nil || shouldRetryLDAP(time.Now()) {
 		if err := refreshLDAPContext(context.WithoutCancel(ctx), false); err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			currentLogger().Error("failed to refresh LDAP snapshot", logKeyError, err)
 		}
 
 		snap = ldapCache.Load()
@@ -774,7 +861,7 @@ func refreshStaleLDAPEntry(ctx context.Context, snap *ldapSnapshot, h string, av
 	}
 
 	if err := doRefreshLDAP(context.WithoutCancel(ctx), snap, true, 0); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		currentLogger().Error("failed to refresh stale LDAP entry", logKeyError, err)
 
 		return av, true
 	}
@@ -1310,10 +1397,10 @@ func resolveAvatarItem(ctx context.Context, hash string, size int) (cacheItem, i
 		return cacheItem{}, http.StatusServiceUnavailable
 	}
 
-	fmt.Fprintln(os.Stderr, err)
+	currentLogger().Error("failed to render avatar", logKeyError, err)
 	fallback, fbErr := renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, size)
 	if fbErr != nil {
-		fmt.Fprintln(os.Stderr, fbErr)
+		currentLogger().Error("failed to render fallback avatar", logKeyError, fbErr)
 
 		return cacheItem{}, http.StatusInternalServerError
 	}
@@ -1361,6 +1448,6 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := w.Write(item.data); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		currentLogger().Error("failed to write avatar response", logKeyError, err)
 	}
 }

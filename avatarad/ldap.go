@@ -57,14 +57,14 @@ func loadRootCAPool() (*x509.CertPool, error) {
 	if len(cfg.CAcrtFile) != 0 {
 		caCert, readErr := os.ReadFile(cfg.CAcrtFile)
 		if readErr != nil {
-			fmt.Fprintf(os.Stderr, "Unable to read CA certificate: %v\n", readErr)
+			currentLogger().Error("unable to read CA certificate", logKeyError, readErr)
 
 			return nil, fmt.Errorf("unable to read CA certificate: %w", readErr)
 		}
 
 		pool := x509.NewCertPool()
 		if ok := pool.AppendCertsFromPEM(caCert); !ok {
-			fmt.Fprintf(os.Stderr, "Unable to add CA certificate\n")
+			currentLogger().Error("unable to add CA certificate")
 
 			return nil, errors.New("unable to add CA certificate")
 		}
@@ -74,7 +74,7 @@ func loadRootCAPool() (*x509.CertPool, error) {
 
 	pool, err := x509.SystemCertPool()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Unable to load system CA pool: %v\n", err)
+		currentLogger().Warn("unable to load system CA pool", logKeyError, err)
 
 		return x509.NewCertPool(), nil
 	}
@@ -336,7 +336,7 @@ func resolveLDAPAvatarBytes(dn string, hashes []string, av []byte, prev *ldapSna
 	}
 
 	if !isDecodableAvatar(av) {
-		fmt.Fprintf(os.Stderr, "Skipping invalid LDAP avatar for %q\n", dn)
+		currentLogger().Warn("skipping invalid LDAP avatar", "dn", dn)
 
 		return nil, false
 	}
@@ -356,7 +356,7 @@ func indexLDAPEntryWithPrev(entry *ldap.Entry, prev *ldapSnapshot, next map[stri
 	}
 
 	if len(av) > maxLDAPAvatarBytes {
-		fmt.Fprintf(os.Stderr, "Skipping oversized LDAP avatar (%d bytes) for %q\n", len(av), entry.DN)
+		currentLogger().Warn("skipping oversized LDAP avatar", "dn", entry.DN, "bytes", len(av))
 
 		return
 	}
