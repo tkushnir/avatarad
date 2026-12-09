@@ -1825,7 +1825,13 @@ func setBaseLDAPTestEnv(t *testing.T) {
 		cfg = prevCfg
 	})
 
-	t.Setenv("LDAP_SSL_CACERT_FILE", "")
+	cfg = config{
+		GravatarRPS:            defaultGravatarRPS,
+		ListenAddr:             serverPort,
+		AllowMD5:               true,
+		VersionEndpointEnabled: true,
+	}
+
 	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
 	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
 	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
@@ -1891,6 +1897,7 @@ func TestLDAPTLSAndDialErrors(t *testing.T) {
 		t.Errorf("Expected error for missing CA file with LDAP_SSL=true")
 	}
 
+	cfg.CAcrtFile = ""
 	t.Setenv("LDAP_SSL_CACERT_FILE", "")
 	t.Setenv("LDAP_VERIFY_CERT", "false")
 	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
@@ -1913,19 +1920,46 @@ func TestLDAPTLSAndDialErrors(t *testing.T) {
 	}
 }
 
-func TestLDAPStartTLSBindAndSearchErrors(t *testing.T) {
-	const ldapsPort = "636"
+func TestLDAPStartTLSHandshakeError(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if conn, acceptErr := ln.Accept(); acceptErr == nil {
+			var buf [1]byte
+			_, _ = conn.Read(buf[:])
+			_ = conn.Close()
+		}
+	})
+	defer func() {
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	_, port, splitErr := net.SplitHostPort(ln.Addr().String())
+	if splitErr != nil {
+		t.Fatalf("SplitHostPort failed: %v", splitErr)
+	}
 
 	setBaseLDAPTestEnv(t)
-	t.Setenv("LDAP_PORT", ldapPort)
+	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
+	t.Setenv("LDAP_PORT", port)
 	t.Setenv("LDAP_SSL", "false")
 	t.Setenv("LDAP_TLS", "true")
-	t.Setenv("LDAP_VERIFY_CERT", "true")
+	t.Setenv("LDAP_VERIFY_CERT", "false")
 	_ = env.Parse(&cfg)
 
-	if err := fillHash(); err == nil {
-		t.Errorf("Expected StartTLS verification error without custom CA")
+	if err = fillHash(); err == nil {
+		t.Errorf("Expected StartTLS error when peer closes connection")
 	}
+}
+
+func TestLDAPBindAndSearchErrors(t *testing.T) {
+	const ldapsPort = "636"
 
 	setBaseLDAPTestEnv(t)
 	t.Setenv("LDAP_PORT", ldapsPort)
@@ -1940,6 +1974,9 @@ func TestLDAPStartTLSBindAndSearchErrors(t *testing.T) {
 	}
 
 	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_PORT", ldapsPort)
+	t.Setenv("LDAP_SSL", "true")
+	t.Setenv("LDAP_TLS", "false")
 	t.Setenv("LDAP_USER_BASE", "ou=missing,"+conf.LdapUserBase)
 	t.Setenv("LDAP_VERIFY_CERT", "false")
 	_ = env.Parse(&cfg)
