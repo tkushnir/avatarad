@@ -160,6 +160,7 @@ var (
 	//go:embed media/default.jpg
 	defaultAvatar    []byte
 	appLogger        atomic.Pointer[slog.Logger]
+	debugEnabled     atomic.Bool
 	exitFunc         = os.Exit
 	ldapCache        atomic.Pointer[ldapSnapshot]
 	gravatarURLCache atomic.Pointer[cachedGravatarURL]
@@ -295,27 +296,26 @@ func configureLogger(w io.Writer) error {
 	}
 
 	appLogger.Store(l)
+	debugEnabled.Store(level <= slog.LevelDebug)
 	slog.SetDefault(l)
 
 	return nil
 }
 
 func debugLog(msg string) {
-	l := currentLogger()
-	if !l.Enabled(context.Background(), slog.LevelDebug) {
+	if !debugEnabled.Load() {
 		return
 	}
 
-	l.Debug(msg)
+	currentLogger().Debug(msg)
 }
 
 func debugLogPair(prefix, suffix string) {
-	l := currentLogger()
-	if !l.Enabled(context.Background(), slog.LevelDebug) {
+	if !debugEnabled.Load() {
 		return
 	}
 
-	l.Debug(prefix + suffix)
+	currentLogger().Debug(prefix + suffix)
 }
 
 func resetCaches() {

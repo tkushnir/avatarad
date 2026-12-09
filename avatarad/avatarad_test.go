@@ -1006,7 +1006,7 @@ func TestParseLogLevel(t *testing.T) {
 		{name: "explicit info overrides debug", raw: "INFO", debug: true, want: slog.LevelInfo},
 		{name: "warn", raw: "warn", debug: false, want: slog.LevelWarn},
 		{name: "warning alias", raw: "warning", debug: false, want: slog.LevelWarn},
-		{name: "error", raw: "error", debug: false, want: slog.LevelError},
+		{name: logKeyError, raw: logKeyError, debug: false, want: slog.LevelError},
 		{name: "invalid", raw: "trace", debug: false, wantErr: true},
 	}
 
@@ -1034,11 +1034,13 @@ func TestParseLogLevel(t *testing.T) {
 
 func TestConfigureLoggerAndDebugLog(t *testing.T) {
 	prevLogger := appLogger.Load()
+	prevDebugEnabled := debugEnabled.Load()
 	prevLevel := cfg.LogLevel
 	prevFormat := cfg.LogFormat
 	prevDebug := cfg.Debug
 	t.Cleanup(func() {
 		appLogger.Store(prevLogger)
+		debugEnabled.Store(prevDebugEnabled)
 		cfg.LogLevel = prevLevel
 		cfg.LogFormat = prevFormat
 		cfg.Debug = prevDebug
@@ -1059,8 +1061,8 @@ func TestConfigureLoggerAndDebugLog(t *testing.T) {
 	}
 
 	buf.Reset()
-	cfg.LogLevel = "error"
-	cfg.LogFormat = "text"
+	cfg.LogLevel = logKeyError
+	cfg.LogFormat = logFormatText
 	if err := configureLogger(&buf); err != nil {
 		t.Fatalf("Expected text logger config to succeed, got %v", err)
 	}
