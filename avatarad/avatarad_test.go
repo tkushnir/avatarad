@@ -2300,3 +2300,399 @@ func TestRenderEdgeCasesAndFallbackFailure(t *testing.T) {
 		t.Errorf("Expected 500 when both user and fallback avatars fail to decode, got %d", w.Code)
 	}
 }
+
+func TestGravatarTransportAndEarlyHeaderAbort(t *testing.T) {
+	const (
+		validHash = "f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4"
+		hugeSize  = "10485760"
+	)
+
+	tr, ok := gravatarClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Expected *http.Transport on gravatarClient")
+	}
+
+	if !tr.ForceAttemptHTTP2 || !tr.DisableCompression {
+		t.Errorf("Expected ForceAttemptHTTP2=true and DisableCompression=true, got h2=%v nocomp=%v",
+			tr.ForceAttemptHTTP2, tr.DisableCompression)
+	}
+
+	var gotAccept atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAccept.Store(r.Header.Get("Accept"))
+		w.Header().Set(contentType, mimeJpeg)
+		w.Header().Set("Content-Length", hugeSize)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+	resetCaches()
+
+	if _, st := fetchGravatar(context.Background(), validHash); st != gravatarNotFound {
+		t.Errorf("Expected oversized Content-Length header to abort early as gravatarNotFound, got %d", st)
+	}
+
+	if accept, _ := gotAccept.Load().(string); accept != acceptHeaderValue {
+		t.Errorf("Expected Accept header %q, got %q", acceptHeaderValue, accept)
+	}
+}
+
+func TestParseAvatarSizeRawQueryAndZeroAllocs(t *testing.T) {
+	const (
+		allocRuns = 100
+		lowerMD5  = "38ff3520bdcc16a3bbe247f78a8e1610"
+	)
+
+	queries := []string{
+		"",
+		"s=",
+		"s",
+		"&s=120",
+		"size=150",
+		"s=120&size=150",
+		"size=150&s=120",
+		"s=120&s=200",
+		"size=150&size=200",
+		"s=&size=150",
+		"%73=%31%32%30",
+		"a+b=1&size=96",
+		"s=0",
+		"s=5000",
+		"s=-10",
+		"s=abc",
+	}
+
+	for _, q := range queries {
+		vals, err := url.ParseQuery(q)
+		if err != nil {
+			t.Fatalf("ParseQuery(%q) failed: %v", q, err)
+		}
+
+		want := parseAvatarSize(vals)
+		if got := parseAvatarSizeRawQuery(q); got != want {
+			t.Errorf("parseAvatarSizeRawQuery(%q) = %d, want %d", q, got, want)
+		}
+	}
+
+	if got := parseAvatarSizeRawQuery("bad%zz=1&s=140"); got != 140 {
+		t.Errorf("Expected valid s after bad escape token, got %d", got)
+	}
+
+	if got := parseAvatarSizeRawQuery("s=%zz"); got != defaultAvatarSize {
+		t.Errorf("Expected default size on bad value escape, got %d", got)
+	}
+
+	rawAllocs := testing.AllocsPerRun(allocRuns, func() {
+		_ = parseAvatarSizeRawQuery("d=identicon&r=g&s=128")
+	})
+	if rawAllocs != 0 {
+		t.Errorf("Expected 0 allocs in parseAvatarSizeRawQuery, got %v", rawAllocs)
+	}
+
+	hashAllocs := testing.AllocsPerRun(allocRuns, func() {
+		_, _ = sanitizeHexHash(lowerMD5)
+	})
+	if hashAllocs != 0 {
+		t.Errorf("Expected 0 allocs in sanitizeHexHash for lowercase hash, got %v", hashAllocs)
+	}
+}
+
+func TestCachePurgeExpiredPriorityEvictionAndDelete(t *testing.T) {
+	const (
+		totalEntries = numCacheShards
+		maxBytes     = 4096
+		maxItem      = 512
+		ttlSec       = 30
+	)
+
+	cache := newShardedCache(totalEntries, maxBytes, maxItem)
+	now := time.Now()
+
+	expiredKey := cacheKey{hash: "exp-item", size: 1}
+	targetShard := cache.shardFor(expiredKey)
+
+	var liveKey, nextKey cacheKey
+	for i := 2; i < 10000; i++ {
+		cand := cacheKey{hash: "cand", size: i}
+		if cache.shardFor(cand) == targetShard {
+			if liveKey.hash == "" {
+				liveKey = cand
+			} else {
+				nextKey = cand
+
+				break
+			}
+		}
+	}
+
+	// Single-entry shard: insert expired item, then replace via priority expiry on set.
+	targetShard.maxEntries = 2
+	cache.set(liveKey, cacheItem{
+		data:      []byte("live"),
+		updatedAt: now,
+		expiresAt: now.Add(ttlSec * time.Second),
+	})
+	cache.set(expiredKey, cacheItem{
+		data:      []byte("expired"),
+		updatedAt: now,
+		expiresAt: now.Add(-time.Second),
+	})
+
+	// Make expiredKey MRU in raw structure so naive tail eviction would drop liveKey.
+	cache.set(nextKey, cacheItem{
+		data:      []byte("next"),
+		updatedAt: now,
+		expiresAt: now.Add(ttlSec * time.Second),
+	})
+
+	if _, ok := cache.get(liveKey, now); !ok {
+		t.Errorf("Expected live entry to survive when expired entry can be evicted first")
+	}
+
+	cache.delete(liveKey)
+	if _, ok := cache.get(liveKey, now); ok {
+		t.Errorf("Expected cache.delete to remove liveKey")
+	}
+
+	purgeExpiredCaches(now.Add(ttlSec * 2 * time.Second))
+	cache.purgeExpired(now.Add(ttlSec * 2 * time.Second))
+	if _, ok := cache.get(nextKey, now.Add(ttlSec*2*time.Second)); ok {
+		t.Errorf("Expected purgeExpired to remove expired entries")
+	}
+}
+
+func TestLDAPFilterAndPagingHelpers(t *testing.T) {
+	const personFilter = "(objectclass=person)"
+
+	if got := buildLDAPSearchFilter("(objectclass=inetOrgPerson)", "mail", "jpegPhoto"); got !=
+		"(&(objectclass=inetOrgPerson)(mail=*)(jpegPhoto=*))" {
+		t.Errorf("Unexpected composite LDAP filter: %q", got)
+	}
+
+	if got := buildLDAPSearchFilter("objectclass=inetOrgPerson", "mail", "jpegPhoto"); got != "objectclass=inetOrgPerson" {
+		t.Errorf("Expected non-parenthesized filter fallback, got %q", got)
+	}
+
+	if got := buildLDAPSearchFilter(personFilter, "", "jpegPhoto"); got != personFilter {
+		t.Errorf("Expected empty attr fallback, got %q", got)
+	}
+
+	if got := buildLDAPSearchFilter(personFilter, "1invalid", "jpegPhoto"); got != personFilter {
+		t.Errorf("Expected leading-digit attr fallback, got %q", got)
+	}
+
+	if got := buildLDAPSearchFilter(personFilter, "mail;lang-en", "jpegPhoto"); got != personFilter {
+		t.Errorf("Expected special attr fallback, got %q", got)
+	}
+
+	paging := ldap.NewControlPaging(ldapPageSize)
+	paging.SetCookie([]byte("cookie-1"))
+	if got := extractPagingCookie([]ldap.Control{paging}); !bytes.Equal(got, []byte("cookie-1")) {
+		t.Errorf("Expected paging cookie 'cookie-1', got %q", got)
+	}
+
+	if got := extractPagingCookie(nil); got != nil {
+		t.Errorf("Expected nil cookie when no paging control present, got %v", got)
+	}
+}
+
+func TestLDAPIndexingSkipsIncompleteOrCorruptEntries(t *testing.T) {
+	const userMail = "dedup@example.org"
+
+	setBaseLDAPTestEnv(t)
+	_ = env.Parse(&cfg)
+
+	now := time.Now()
+	validImg := makeSmallTestPNG(t)
+	next := make(map[string]avatar)
+
+	indexLDAPEntry(&ldap.Entry{DN: "uid=nomail"}, next, now)
+	indexLDAPEntry(&ldap.Entry{
+		DN:         "uid=noavatar",
+		Attributes: []*ldap.EntryAttribute{{Name: cfg.LdapEmailAttr, Values: []string{userMail}}},
+	}, next, now)
+	indexLDAPEntry(&ldap.Entry{
+		DN: "uid=blankmail",
+		Attributes: []*ldap.EntryAttribute{
+			{Name: cfg.LdapEmailAttr, Values: []string{"   "}},
+			{Name: cfg.LdapAvatarAttr, ByteValues: [][]byte{validImg}},
+		},
+	}, next, now)
+	indexLDAPEntry(&ldap.Entry{
+		DN: "uid=corrupt",
+		Attributes: []*ldap.EntryAttribute{
+			{Name: cfg.LdapEmailAttr, Values: []string{userMail}},
+			{Name: cfg.LdapAvatarAttr, ByteValues: [][]byte{[]byte("not-an-image")}},
+		},
+	}, next, now)
+	if len(next) != 0 {
+		t.Fatalf("Expected invalid/incomplete entries to be skipped, got %d", len(next))
+	}
+}
+
+func TestLDAPDeduplicationAndNewEntryInvalidation(t *testing.T) {
+	const (
+		userMail  = "dedup@example.org"
+		addedHash = "f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5"
+	)
+
+	setBaseLDAPTestEnv(t)
+	_ = env.Parse(&cfg)
+
+	now := time.Now()
+	validImg := makeSmallTestPNG(t)
+	hashes := indexMailHashes(userMail, true)
+	prev := &ldapSnapshot{
+		entries: map[string]avatar{
+			hashes[0]: {Image: validImg, LastUpdate: now.Add(-time.Minute)},
+		},
+		updatedAt: now.Add(-time.Minute),
+	}
+
+	dupBuf := append([]byte(nil), validImg...)
+	entry := &ldap.Entry{
+		DN: "uid=dedup",
+		Attributes: []*ldap.EntryAttribute{
+			{Name: cfg.LdapEmailAttr, Values: []string{userMail}},
+			{Name: cfg.LdapAvatarAttr, ByteValues: [][]byte{dupBuf}},
+		},
+	}
+
+	next := make(map[string]avatar)
+	indexLDAPEntryWithPrev(entry, prev, next, now)
+	if &next[hashes[0]].Image[0] != &validImg[0] {
+		t.Errorf("Expected unchanged LDAP avatar to reuse previous byte slice")
+	}
+
+	freshNext := make(map[string]avatar)
+	indexLDAPEntry(entry, freshNext, now)
+	if &freshNext[hashes[0]].Image[0] == &dupBuf[0] {
+		t.Errorf("Expected newly indexed LDAP avatar to be cloned from entry buffer")
+	}
+
+	extKey := cacheKey{hash: addedHash, size: rawAvatarKeySize}
+	renderKey := cacheKey{hash: addedHash, size: defaultAvatarSize}
+	exp := now.Add(time.Minute)
+	renderCache.set(renderKey, cacheItem{data: validImg, updatedAt: now, expiresAt: exp})
+	extCache.set(extKey, cacheItem{data: validImg, updatedAt: now, expiresAt: exp})
+	extNegCache.set(extKey, cacheItem{isDefault: true, updatedAt: now, expiresAt: exp})
+
+	freshNext[addedHash] = avatar{Image: validImg, LastUpdate: now}
+	invalidateLDAPRenderCache(prev, freshNext)
+
+	_, hasRender := renderCache.get(renderKey, now)
+	_, hasExt := extCache.get(extKey, now)
+	_, hasNeg := extNegCache.get(extKey, now)
+	if hasRender || hasExt || hasNeg {
+		t.Errorf("Expected all caches for newly added LDAP hash to be invalidated")
+	}
+}
+
+func TestRefreshSkipAndCorruptExtCacheEviction(t *testing.T) {
+	const (
+		corruptExtHash = "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+		tinyDim        = 16
+		longBase       = 15 * time.Minute
+	)
+
+	now := time.Now()
+	snapA := &ldapSnapshot{entries: map[string]avatar{}, updatedAt: now}
+	snapB := &ldapSnapshot{entries: map[string]avatar{}, updatedAt: now}
+
+	if !shouldSkipLDAPRefresh(snapB, snapA, true, 0) {
+		t.Errorf("Expected refresh to be skipped when snapshot was already replaced")
+	}
+
+	if !shouldSkipLDAPRefresh(snapA, nil, true, time.Minute) {
+		t.Errorf("Expected periodic refresh to be skipped when snapshot is younger than minAge")
+	}
+
+	if got := nextRefreshDelay(longBase, true); got != ldapRetryBackoffSec*time.Second {
+		t.Errorf("Expected retry delay %v on failure, got %v", ldapRetryBackoffSec*time.Second, got)
+	}
+
+	if got := nextRefreshDelay(longBase, false); got != longBase {
+		t.Errorf("Expected normal delay %v on success, got %v", longBase, got)
+	}
+
+	ldapCache.Store(snapA)
+	if !safeRefreshLDAPContext(context.Background()) {
+		t.Errorf("Expected safeRefreshLDAPContext to succeed on fresh snapshot")
+	}
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: now})
+	extKey := cacheKey{hash: corruptExtHash, size: rawAvatarKeySize}
+	extCache.set(extKey, cacheItem{
+		data:      makePNGHeaderBomb(tinyDim, tinyDim),
+		updatedAt: now,
+		expiresAt: now.Add(time.Minute),
+	})
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+corruptExtHash, nil)
+	avatarHandler(w, r)
+	if w.Code != http.StatusOK {
+		t.Errorf("Expected fallback 200 OK when extCache entry fails full decode, got %d", w.Code)
+	}
+
+	if _, ok := extCache.get(extKey, now); ok {
+		t.Errorf("Expected corrupt extCache entry to be evicted after decode failure")
+	}
+}
+
+func TestLDAPRefreshContextCancellation(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+
+	accepted := make(chan struct{})
+	doneConn := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if conn, acceptErr := ln.Accept(); acceptErr == nil {
+			close(accepted)
+			<-doneConn
+			_ = conn.Close()
+		}
+	})
+	defer func() {
+		close(doneConn)
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	_, port, splitErr := net.SplitHostPort(ln.Addr().String())
+	if splitErr != nil {
+		t.Fatalf("SplitHostPort failed: %v", splitErr)
+	}
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
+	t.Setenv("LDAP_PORT", port)
+	t.Setenv("LDAP_SSL", "false")
+	t.Setenv("LDAP_TLS", "false")
+	_ = env.Parse(&cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- fillHashContext(ctx)
+	}()
+
+	<-accepted
+	cancel()
+
+	if fillErr := <-errCh; fillErr == nil {
+		t.Errorf("Expected canceled fillHashContext to return an error")
+	}
+}

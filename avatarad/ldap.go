@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5" // #nosec G501
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -134,7 +136,7 @@ func currentTLSConfig() (*tls.Config, error) {
 	return tlsConfig.Clone(), nil
 }
 
-func dialLDAP(ldapServPort string) (*ldap.Conn, error) {
+func dialLDAP(ctx context.Context, ldapServPort string) (*ldap.Conn, error) {
 	dialer := &net.Dialer{Timeout: ldapDialTimeoutSec * time.Second}
 
 	if cfg.LdapSSL {
@@ -143,19 +145,25 @@ func dialLDAP(ldapServPort string) (*ldap.Conn, error) {
 			return nil, fmt.Errorf("while preparing TLS for LDAP server %s: %w", ldapServPort, err)
 		}
 
-		conn, err := ldap.DialURL("ldaps://"+ldapServPort,
-			ldap.DialWithDialer(dialer), ldap.DialWithTLSConfig(tc))
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tc}
+		rawConn, err := tlsDialer.DialContext(ctx, "tcp", ldapServPort)
 		if err != nil {
 			return nil, fmt.Errorf("while connecting to LDAP server %s: %w", ldapServPort, err)
 		}
 
+		conn := ldap.NewConn(rawConn, true)
+		conn.Start()
+
 		return conn, nil
 	}
 
-	conn, err := ldap.DialURL("ldap://"+ldapServPort, ldap.DialWithDialer(dialer))
+	rawConn, err := dialer.DialContext(ctx, "tcp", ldapServPort)
 	if err != nil {
 		return nil, fmt.Errorf("while connecting to LDAP server %s: %w", ldapServPort, err)
 	}
+
+	conn := ldap.NewConn(rawConn, false)
+	conn.Start()
 
 	return conn, nil
 }
@@ -177,39 +185,110 @@ func startLDAPTLS(l *ldap.Conn, ldapServPort string) error {
 	return nil
 }
 
-func getEntries() ([]*ldap.Entry, error) {
+func isLDAPAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isLDAPAttrChar(c byte) bool {
+	return isLDAPAlpha(c) || (c >= '0' && c <= '9') || c == '-'
+}
+
+func isSimpleLDAPAttr(attr string) bool {
+	if attr == "" || !isLDAPAlpha(attr[0]) {
+		return false
+	}
+
+	for i := 1; i < len(attr); i++ {
+		if !isLDAPAttrChar(attr[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func buildLDAPSearchFilter(userFilter, emailAttr, avatarAttr string) string {
+	trimmed := strings.TrimSpace(userFilter)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "(") || !strings.HasSuffix(trimmed, ")") {
+		return userFilter
+	}
+
+	if !isSimpleLDAPAttr(emailAttr) || !isSimpleLDAPAttr(avatarAttr) {
+		return userFilter
+	}
+
+	return "(&" + trimmed + "(" + emailAttr + "=*)(" + avatarAttr + "=*))"
+}
+
+func extractPagingCookie(controls []ldap.Control) []byte {
+	ctrl := ldap.FindControl(controls, ldap.ControlTypePaging)
+	if pagingCtrl, ok := ctrl.(*ldap.ControlPaging); ok {
+		return pagingCtrl.Cookie
+	}
+
+	return nil
+}
+
+func runPagedSearch(ctx context.Context, l *ldap.Conn, onEntry func(*ldap.Entry)) error {
+	pagingCtrl := ldap.NewControlPaging(ldapPageSize)
+	filter := buildLDAPSearchFilter(cfg.LdapUserFilter, cfg.LdapEmailAttr, cfg.LdapAvatarAttr)
+	attrs := []string{cfg.LdapEmailAttr, cfg.LdapAvatarAttr}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("while searching LDAP database: %w", err)
+		}
+
+		searchRequest := ldap.NewSearchRequest(cfg.LdapUserBase,
+			ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, ldapSearchTimeSec, false,
+			filter, attrs, []ldap.Control{pagingCtrl})
+
+		sr, err := l.Search(searchRequest)
+		if err != nil {
+			return fmt.Errorf("while searching LDAP database: %w", err)
+		}
+
+		for _, entry := range sr.Entries {
+			onEntry(entry)
+		}
+
+		cookie := extractPagingCookie(sr.Controls)
+		if len(cookie) == 0 {
+			return nil
+		}
+
+		pagingCtrl.SetCookie(cookie)
+	}
+}
+
+func streamLDAPEntries(ctx context.Context, onEntry func(*ldap.Entry)) error {
 	ldapServPort := net.JoinHostPort(cfg.LdapServerFQDN, strconv.Itoa(cfg.LdapPort))
 
-	l, err := dialLDAP(ldapServPort)
+	l, err := dialLDAP(ctx, ldapServPort)
 	if err != nil {
-		return nil, err
+		return err
 	}
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = l.Close()
+	})
 	defer func() {
-		if closeErr := l.Close(); closeErr != nil {
-			fmt.Fprintf(os.Stderr, "while closing connection to LDAP server %s: %v\n", ldapServPort, closeErr)
+		if stopCancel() {
+			_ = l.Close()
 		}
 	}()
 
 	l.SetTimeout(ldapReqTimeoutSec * time.Second)
 
 	if err = startLDAPTLS(l, ldapServPort); err != nil {
-		return nil, err
+		return err
 	}
 
 	if err = l.Bind(cfg.LdapBindUser, cfg.LdapBindPasswd); err != nil {
-		return nil, fmt.Errorf("while binding to LDAP server %s: %w", ldapServPort, err)
+		return fmt.Errorf("while binding to LDAP server %s: %w", ldapServPort, err)
 	}
 
-	searchRequest := ldap.NewSearchRequest(cfg.LdapUserBase,
-		ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, ldapSearchTimeSec, false,
-		cfg.LdapUserFilter, []string{cfg.LdapEmailAttr, cfg.LdapAvatarAttr}, nil)
-
-	sr, err := l.SearchWithPaging(searchRequest, ldapPageSize)
-	if err != nil {
-		return nil, fmt.Errorf("while searching LDAP database: %w", err)
-	}
-
-	return sr.Entries, nil
+	return runPagedSearch(ctx, l, onEntry)
 }
 
 func indexMailHashes(rawMail string, allowMD5 bool) []string {
@@ -220,23 +299,52 @@ func indexMailHashes(rawMail string, allowMD5 bool) []string {
 
 	hashes := make([]string, 0, hashesPerEntry)
 	if allowMD5 {
-		hashes = append(hashes, fmt.Sprintf("%x", md5.Sum([]byte(mail)))) // #nosec G401
+		md5Sum := md5.Sum([]byte(mail)) // #nosec G401
+		hashes = append(hashes, hex.EncodeToString(md5Sum[:]))
 	}
 
-	hashes = append(hashes, fmt.Sprintf("%x", sha256.Sum256([]byte(mail))))
+	shaSum := sha256.Sum256([]byte(mail))
+	hashes = append(hashes, hex.EncodeToString(shaSum[:]))
 
 	return hashes
 }
 
 func storeLDAPEntry(next map[string]avatar, hash string, img []byte, now time.Time) {
-	debugLog(hash + " → LDAP")
+	debugLogPair(hash, " → LDAP")
 	next[hash] = avatar{
 		Image:      img,
 		LastUpdate: now,
 	}
 }
 
-func indexLDAPEntry(entry *ldap.Entry, next map[string]avatar, now time.Time) {
+func collectEntryHashes(mails []string, allowMD5 bool) []string {
+	hashes := make([]string, 0, len(mails)*hashesPerEntry)
+	for _, rawMail := range mails {
+		hashes = append(hashes, indexMailHashes(rawMail, allowMD5)...)
+	}
+
+	return hashes
+}
+
+func resolveLDAPAvatarBytes(dn string, hashes []string, av []byte, prev *ldapSnapshot) ([]byte, bool) {
+	if prev != nil {
+		for _, h := range hashes {
+			if prevAv, ok := prev.entries[h]; ok && bytes.Equal(prevAv.Image, av) {
+				return prevAv.Image, true
+			}
+		}
+	}
+
+	if !isDecodableAvatar(av) {
+		fmt.Fprintf(os.Stderr, "Skipping invalid LDAP avatar for %q\n", dn)
+
+		return nil, false
+	}
+
+	return bytes.Clone(av), true
+}
+
+func indexLDAPEntryWithPrev(entry *ldap.Entry, prev *ldapSnapshot, next map[string]avatar, now time.Time) {
 	mails := entry.GetAttributeValues(cfg.LdapEmailAttr)
 	if len(mails) == 0 {
 		return
@@ -253,11 +361,23 @@ func indexLDAPEntry(entry *ldap.Entry, next map[string]avatar, now time.Time) {
 		return
 	}
 
-	for _, rawMail := range mails {
-		for _, h := range indexMailHashes(rawMail, cfg.AllowMD5) {
-			storeLDAPEntry(next, h, av, now)
-		}
+	hashes := collectEntryHashes(mails, cfg.AllowMD5)
+	if len(hashes) == 0 {
+		return
 	}
+
+	img, ok := resolveLDAPAvatarBytes(entry.DN, hashes, av, prev)
+	if !ok {
+		return
+	}
+
+	for _, h := range hashes {
+		storeLDAPEntry(next, h, img, now)
+	}
+}
+
+func indexLDAPEntry(entry *ldap.Entry, next map[string]avatar, now time.Time) {
+	indexLDAPEntryWithPrev(entry, nil, next, now)
 }
 
 func invalidateLDAPRenderCache(prev *ldapSnapshot, next map[string]avatar) {
@@ -271,20 +391,31 @@ func invalidateLDAPRenderCache(prev *ldapSnapshot, next map[string]avatar) {
 			renderCache.deleteByHash(h)
 		}
 	}
+
+	for h := range next {
+		if _, existed := prev.entries[h]; !existed {
+			renderCache.deleteByHash(h)
+			extKey := cacheKey{hash: h, size: rawAvatarKeySize}
+			extCache.delete(extKey)
+			extNegCache.delete(extKey)
+		}
+	}
 }
 
-func fillHash() error {
-	entries, err := getEntries()
-	if err != nil {
-		return err
+func fillHashContext(ctx context.Context) error {
+	prev := ldapCache.Load()
+	initCap := 0
+	if prev != nil {
+		initCap = len(prev.entries)
 	}
 
 	now := time.Now()
-	prev := ldapCache.Load()
-	next := make(map[string]avatar, len(entries)*hashesPerEntry)
+	next := make(map[string]avatar, initCap)
 
-	for _, entry := range entries {
-		indexLDAPEntry(entry, next, now)
+	if err := streamLDAPEntries(ctx, func(entry *ldap.Entry) {
+		indexLDAPEntryWithPrev(entry, prev, next, now)
+	}); err != nil {
+		return err
 	}
 
 	ldapCache.Store(&ldapSnapshot{
@@ -294,4 +425,8 @@ func fillHash() error {
 	invalidateLDAPRenderCache(prev, next)
 
 	return nil
+}
+
+func fillHash() error {
+	return fillHashContext(context.Background())
 }

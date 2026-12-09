@@ -105,9 +105,19 @@ func (c *shardedCache) set(key cacheKey, item cacheItem) {
 	c.shardFor(key).set(key, item)
 }
 
+func (c *shardedCache) delete(key cacheKey) {
+	c.shardFor(key).delete(key)
+}
+
 func (c *shardedCache) deleteByHash(hash string) {
 	for i := range c.shards {
 		c.shards[i].deleteByHash(hash)
+	}
+}
+
+func (c *shardedCache) purgeExpired(now time.Time) {
+	for i := range c.shards {
+		c.shards[i].purgeExpired(now)
 	}
 }
 
@@ -135,6 +145,19 @@ func (s *cacheShard) removeNode(n *lruNode) {
 	s.unlink(n)
 	delete(s.items, n.key)
 	s.curBytes -= entryBytes(n.key, n.item)
+	n.key = cacheKey{}
+	n.item = cacheItem{}
+}
+
+func (s *cacheShard) evictExpiredLocked(now time.Time) {
+	for node := s.root.prev; node != &s.root; {
+		prev := node.prev
+		if !now.Before(node.item.expiresAt) {
+			s.removeNode(node)
+		}
+
+		node = prev
+	}
 }
 
 func (s *cacheShard) get(key cacheKey, now time.Time) (cacheItem, bool) {
@@ -173,14 +196,31 @@ func (s *cacheShard) set(key cacheKey, item cacheItem) {
 		s.unlink(existing)
 		s.pushFront(existing)
 	} else {
-		node := &lruNode{key: key, item: item}
-		s.items[key] = node
+		storedKey := cacheKey{
+			hash: strings.Clone(key.hash),
+			size: key.size,
+		}
+		node := &lruNode{key: storedKey, item: item}
+		s.items[storedKey] = node
 		s.pushFront(node)
 		s.curBytes += itemSize
 	}
 
+	if (len(s.items) > s.maxEntries || s.curBytes > s.maxBytes) && !item.updatedAt.IsZero() {
+		s.evictExpiredLocked(item.updatedAt)
+	}
+
 	for len(s.items) > s.maxEntries || s.curBytes > s.maxBytes {
 		s.removeNode(s.root.prev)
+	}
+}
+
+func (s *cacheShard) delete(key cacheKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if node, ok := s.items[key]; ok {
+		s.removeNode(node)
 	}
 }
 
@@ -192,6 +232,15 @@ func (s *cacheShard) deleteByHash(hash string) {
 		if k.hash == hash {
 			s.removeNode(node)
 		}
+	}
+}
+
+func (s *cacheShard) purgeExpired(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.items) > 0 {
+		s.evictExpiredLocked(now)
 	}
 }
 

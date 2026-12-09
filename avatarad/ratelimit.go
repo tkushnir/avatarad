@@ -32,6 +32,34 @@ func (tb *tokenBucket) configure(rps int, now time.Time) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
+	tb.configureLocked(rps, now)
+}
+
+func (tb *tokenBucket) allow(now time.Time) bool {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	return tb.allowLocked(now)
+}
+
+func (tb *tokenBucket) allowAtRate(rps int, now time.Time) bool {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	tb.configureLocked(rps, now)
+
+	return tb.allowLocked(now)
+}
+
+func (tb *tokenBucket) reset() {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	tb.tokens = tb.burst
+	tb.last = time.Time{}
+}
+
+func (tb *tokenBucket) configureLocked(rps int, now time.Time) {
 	if rps <= 0 {
 		tb.rate = 0
 		tb.burst = 0
@@ -52,10 +80,7 @@ func (tb *tokenBucket) configure(rps int, now time.Time) {
 	tb.last = now
 }
 
-func (tb *tokenBucket) allow(now time.Time) bool {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-
+func (tb *tokenBucket) allowLocked(now time.Time) bool {
 	if tb.rate <= 0 {
 		return true
 	}
@@ -75,12 +100,4 @@ func (tb *tokenBucket) allow(now time.Time) bool {
 	tb.tokens--
 
 	return true
-}
-
-func (tb *tokenBucket) reset() {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-
-	tb.tokens = tb.burst
-	tb.last = time.Time{}
 }
