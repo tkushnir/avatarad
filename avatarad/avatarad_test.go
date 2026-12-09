@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/caarlos0/env/v11"
+	"github.com/go-ldap/ldap/v3"
 )
 
 type Version struct {
@@ -40,6 +41,11 @@ type Conf struct {
 	LdapUserBase   string `env:"LDAP_USER_BASE,required"`
 }
 
+type failResponseWriter struct {
+	header http.Header
+	status int
+}
+
 const (
 	ldapPort = "389"
 	mimeJpeg = "image/jpeg"
@@ -50,6 +56,7 @@ const (
 
 var (
 	errTestErrorMsg = errors.New("test error message")
+	errTestWrite    = errors.New("simulated response write error")
 )
 
 var conf Conf
@@ -1787,5 +1794,472 @@ func TestClientCancelDoesNotFailPeerRenderSingleflight(t *testing.T) {
 	if w2.Code != http.StatusOK || w2.Header().Get(contentType) != mimePng {
 		t.Errorf("Expected peer client to succeed with PNG, got code=%d ct=%q",
 			w2.Code, w2.Header().Get(contentType))
+	}
+}
+
+func (w *failResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+
+	return w.header
+}
+
+func (w *failResponseWriter) Write(_ []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+
+	return 0, errTestWrite
+}
+
+func (w *failResponseWriter) WriteHeader(statusCode int) {
+	w.status = statusCode
+}
+
+func setBaseLDAPTestEnv(t *testing.T) {
+	t.Helper()
+
+	prevCfg := cfg
+	t.Cleanup(func() {
+		cfg = prevCfg
+	})
+
+	t.Setenv("LDAP_SSL_CACERT_FILE", "")
+	t.Setenv("LDAP_SERVER_FQDN", conf.LdapServerFQDN)
+	t.Setenv("LDAP_BIND_USER", conf.LdapBindUser)
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd)
+	t.Setenv("LDAP_USER_BASE", conf.LdapUserBase)
+}
+
+func TestTokenBucketReconfigureAndLazyInit(t *testing.T) {
+	const initialRPS = 5
+
+	now := time.Now()
+	tb := newTokenBucket(initialRPS)
+	tb.reset()
+
+	if !tb.allow(now) {
+		t.Fatalf("Expected positive-rate bucket after reset to allow request")
+	}
+
+	tb.configure(0, now)
+	if !tb.allow(now) {
+		t.Errorf("Expected disabled bucket after configure(0) to allow requests")
+	}
+}
+
+func TestLDAPIndexingEdgeCases(t *testing.T) {
+	setBaseLDAPTestEnv(t)
+	_ = env.Parse(&cfg)
+
+	if got := indexMailHashes("   ", true); got != nil {
+		t.Errorf("Expected nil hashes for blank email, got %v", got)
+	}
+
+	bigEntry := &ldap.Entry{
+		DN: "uid=oversized,ou=users,dc=example,dc=org",
+		Attributes: []*ldap.EntryAttribute{
+			{
+				Name:   cfg.LdapEmailAttr,
+				Values: []string{"oversized@example.org"},
+			},
+			{
+				Name:       cfg.LdapAvatarAttr,
+				ByteValues: [][]byte{make([]byte, maxLDAPAvatarBytes+1)},
+			},
+		},
+	}
+
+	next := make(map[string]avatar)
+	indexLDAPEntry(bigEntry, next, time.Now())
+	if len(next) != 0 {
+		t.Errorf("Expected oversized LDAP avatar to be skipped, got %d entries", len(next))
+	}
+}
+
+func TestLDAPTLSAndDialErrors(t *testing.T) {
+	const missingCA = "/path/does/not/exist/ca.pem"
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_SSL", "true")
+	t.Setenv("LDAP_TLS", "false")
+	t.Setenv("LDAP_SSL_CACERT_FILE", missingCA)
+	_ = env.Parse(&cfg)
+
+	if err := fillHash(); err == nil {
+		t.Errorf("Expected error for missing CA file with LDAP_SSL=true")
+	}
+
+	t.Setenv("LDAP_SSL_CACERT_FILE", "")
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
+	t.Setenv("LDAP_PORT", "1")
+	_ = env.Parse(&cfg)
+
+	if err := fillHash(); err == nil {
+		t.Errorf("Expected ldaps dial failure on unreachable port")
+	}
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_PORT", ldapPort)
+	t.Setenv("LDAP_SSL", "false")
+	t.Setenv("LDAP_TLS", "true")
+	t.Setenv("LDAP_SSL_CACERT_FILE", missingCA)
+	_ = env.Parse(&cfg)
+
+	if err := fillHash(); err == nil {
+		t.Errorf("Expected StartTLS preparation error for missing CA file")
+	}
+}
+
+func TestLDAPStartTLSBindAndSearchErrors(t *testing.T) {
+	const ldapsPort = "636"
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_PORT", ldapPort)
+	t.Setenv("LDAP_SSL", "false")
+	t.Setenv("LDAP_TLS", "true")
+	t.Setenv("LDAP_VERIFY_CERT", "true")
+	_ = env.Parse(&cfg)
+
+	if err := fillHash(); err == nil {
+		t.Errorf("Expected StartTLS verification error without custom CA")
+	}
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_PORT", ldapsPort)
+	t.Setenv("LDAP_SSL", "true")
+	t.Setenv("LDAP_TLS", "false")
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	t.Setenv("LDAP_BIND_PASSWORD", conf.LdapBindPasswd+"-invalid")
+	_ = env.Parse(&cfg)
+
+	if err := fillHash(); err == nil {
+		t.Errorf("Expected LDAP bind error with wrong credentials")
+	}
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_USER_BASE", "ou=missing,"+conf.LdapUserBase)
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	_ = env.Parse(&cfg)
+
+	if err := fillHash(); err == nil {
+		t.Errorf("Expected LDAP search error for non-existent user base")
+	}
+}
+
+func TestHandlerHeadAndWriteErrors(t *testing.T) {
+	const testHash = "12121212121212121212121212121212"
+
+	prevVer := cfg.VersionEndpointEnabled
+	cfg.VersionEndpointEnabled = true
+	defer func() { cfg.VersionEndpointEnabled = prevVer }()
+
+	wHeadV := httptest.NewRecorder()
+	rHeadV := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/version", nil)
+	versionHandler(wHeadV, rHeadV)
+	if wHeadV.Code != http.StatusOK || wHeadV.Body.Len() != 0 {
+		t.Errorf("Expected 200 empty body for HEAD /version, got code=%d len=%d",
+			wHeadV.Code, wHeadV.Body.Len())
+	}
+
+	wHeadH := httptest.NewRecorder()
+	rHeadH := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/healthz", nil)
+	healthzHandler(wHeadH, rHeadH)
+	if wHeadH.Code != http.StatusOK || wHeadH.Body.Len() != 0 {
+		t.Errorf("Expected 200 empty body for HEAD /healthz, got code=%d len=%d",
+			wHeadH.Code, wHeadH.Body.Len())
+	}
+
+	rGetV := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/version", nil)
+	versionHandler(&failResponseWriter{}, rGetV)
+
+	rGetH := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
+	healthzHandler(&failResponseWriter{}, rGetH)
+
+	seedCachedTestHash(t, testHash, makeSmallTestPNG(t))
+	fw := &failResponseWriter{}
+	rGetA := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+testHash, nil)
+	avatarHandler(fw, rGetA)
+	if fw.status != http.StatusOK {
+		t.Errorf("Expected status 200 before write failure, got %d", fw.status)
+	}
+
+	prevAddr := cfg.ListenAddr
+	cfg.ListenAddr = ""
+	svc := newService()
+	cfg.ListenAddr = prevAddr
+	if svc.httpServer.Addr != serverPort {
+		t.Errorf("Expected fallback addr %q, got %q", serverPort, svc.httpServer.Addr)
+	}
+}
+
+func TestMainGravatarHTTPWarning(t *testing.T) {
+	var lc net.ListenConfig
+	l, err := lc.Listen(context.Background(), "tcp", serverPort)
+	if err != nil {
+		t.Errorf("%v", err)
+
+		return
+	}
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			t.Errorf("%v while closing listener", closeErr)
+		}
+	}()
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_VERIFY_CERT", "false")
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", "http://127.0.0.1:8080")
+
+	main()
+}
+
+func TestExternalCacheHitsAcrossSizes(t *testing.T) {
+	const (
+		posHash          = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+		negHash          = "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+		wantGravatarHits = 2
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/"+posHash {
+			w.Header().Set(contentType, mimePng)
+			_, _ = w.Write(pngBytes)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	t.Setenv("DEBUG", "true")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: time.Now()})
+
+	for _, path := range []string{
+		"/avatar/" + posHash + "?s=64",
+		"/avatar/" + posHash + "?s=96",
+		"/avatar/" + negHash + "?s=64",
+		"/avatar/" + negHash + "?s=96",
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil)
+		avatarHandler(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("Expected 200 for %q, got %d", path, w.Code)
+		}
+	}
+
+	if got := hits.Load(); got != wantGravatarHits {
+		t.Errorf("Expected %d upstream Gravatar hits after cache reuse, got %d", wantGravatarHits, got)
+	}
+
+	posKey := cacheKey{hash: posHash, size: rawAvatarKeySize}
+	if _, err := doExternalFetch(context.Background(), posHash, posKey); err != nil {
+		t.Errorf("Unexpected doExternalFetch error on warm cache: %v", err)
+	}
+}
+
+func TestExternalDirectAndCanceledPaths(t *testing.T) {
+	const validHash = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3"
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("GRAVATAR_ENABLED", "true")
+	t.Setenv("DEBUG", "true")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, isDef := fetchExternalAvatar(canceledCtx, validHash); !isDef {
+		t.Errorf("Expected default avatar when context is already canceled")
+	}
+
+	if _, isDef, cacheable := resolveExternalBytes(context.Background(), "bad-hash"); !isDef || cacheable {
+		t.Errorf("Expected non-cacheable default for invalid hash in resolveExternalBytes")
+	}
+
+	cfg.GravatarEnabled = false
+	if _, isDef, cacheable := resolveExternalBytes(context.Background(), validHash); !isDef || cacheable {
+		t.Errorf("Expected non-cacheable default when Gravatar disabled in resolveExternalBytes")
+	}
+}
+
+func TestFetchGravatarFailureModes(t *testing.T) {
+	const (
+		emptyHash   = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+		corruptHash = "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2"
+		truncHash   = "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+	)
+
+	if _, st := fetchGravatar(context.Background(), "not-hex"); st != gravatarNotFound {
+		t.Errorf("Expected gravatarNotFound for invalid hash, got %d", st)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/" + emptyHash:
+			w.Header().Set(contentType, mimePng)
+			w.WriteHeader(http.StatusOK)
+		case "/" + corruptHash:
+			w.Header().Set(contentType, mimePng)
+			_, _ = io.WriteString(w, "corrupt-image-bytes")
+		case "/" + truncHash:
+			w.Header().Set(contentType, mimePng)
+			w.Header().Set("Content-Length", "64")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "part")
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+			if conn, _, err := rc.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("GRAVATAR_URL", srv.URL)
+	_ = env.Parse(&cfg)
+
+	if _, st := fetchGravatar(context.Background(), emptyHash); st != gravatarNotFound {
+		t.Errorf("Expected empty 200 response to return gravatarNotFound, got %d", st)
+	}
+
+	if _, st := fetchGravatar(context.Background(), corruptHash); st != gravatarNotFound {
+		t.Errorf("Expected corrupt 200 image to return gravatarNotFound, got %d", st)
+	}
+
+	if _, st := fetchGravatar(context.Background(), truncHash); st != gravatarTransientErr {
+		t.Errorf("Expected truncated body to return gravatarTransientErr, got %d", st)
+	}
+
+	srv.Close()
+	if _, st := fetchGravatar(context.Background(), emptyHash); st != gravatarTransientErr {
+		t.Errorf("Expected closed server to return gravatarTransientErr, got %d", st)
+	}
+}
+
+func TestGravatarConcurrencySlotExhausted(t *testing.T) {
+	const validHash = "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4"
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("GRAVATAR_URL", "https://example.org/avatar")
+	_ = env.Parse(&cfg)
+
+	for range maxConcurrentGravatar {
+		gravatarSem <- struct{}{}
+	}
+	defer func() {
+		for range maxConcurrentGravatar {
+			<-gravatarSem
+		}
+	}()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, st := fetchGravatar(canceledCtx, validHash); st != gravatarTransientErr {
+		t.Errorf("Expected gravatarTransientErr when gravatarSem is full, got %d", st)
+	}
+}
+
+func TestLDAPStaleEntryAndNilSnapshot(t *testing.T) {
+	const (
+		staleHash  = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+		staleHours = 2
+	)
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("LDAP_SERVER_FQDN", "127.0.0.1")
+	t.Setenv("LDAP_PORT", "1")
+	t.Setenv("LDAP_SSL", "false")
+	_ = env.Parse(&cfg)
+
+	resetCaches()
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries: map[string]avatar{
+			staleHash: {
+				Image:      makeSmallTestPNG(t),
+				LastUpdate: now.Add(-staleHours * time.Hour),
+			},
+		},
+		updatedAt: now,
+	})
+
+	if err := refreshLDAP(false); err != nil {
+		t.Errorf("Expected fresh snapshot to skip non-forced LDAP refresh, got %v", err)
+	}
+
+	if av, ok := lookupLDAPAvatar(staleHash); !ok || len(av.Image) == 0 {
+		t.Errorf("Expected stale LDAP entry to be served when forced refresh fails")
+	}
+
+	resetCaches()
+	if _, ok := lookupLDAPAvatar(staleHash); ok {
+		t.Errorf("Expected lookupLDAPAvatar to miss when snapshot is nil and LDAP unreachable")
+	}
+}
+
+func TestRenderEdgeCasesAndFallbackFailure(t *testing.T) {
+	const (
+		tinyDim  = 16
+		warmHash = "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
+		badHash  = "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3"
+	)
+
+	if _, _, err := decodeAvatar(makePNGHeaderBomb(tinyDim, tinyDim)); err == nil {
+		t.Errorf("Expected truncated PNG with valid dimensions to fail image.Decode")
+	}
+
+	pngBytes := makeSmallTestPNG(t)
+	for range maxConcurrentRenders {
+		renderSem <- struct{}{}
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, busyErr := renderAvatarBytes(canceledCtx, avatar{Image: pngBytes}, defaultAvatarSize, time.Now())
+	for range maxConcurrentRenders {
+		<-renderSem
+	}
+	if !errors.Is(busyErr, errRenderBusy) {
+		t.Errorf("Expected errRenderBusy from renderAvatarBytes, got %v", busyErr)
+	}
+
+	resetCaches()
+	warmKey := cacheKey{hash: warmHash, size: defaultAvatarSize}
+	renderCache.set(warmKey, cacheItem{data: pngBytes, expiresAt: time.Now().Add(time.Minute)})
+	if _, err := doRenderAvatar(context.Background(), warmKey, avatar{}, defaultAvatarSize); err != nil {
+		t.Errorf("Unexpected error on warm renderCache in doRenderAvatar: %v", err)
+	}
+
+	origDefault := defaultAvatar
+	defaultAvatar = []byte("corrupt-default-avatar")
+	defer func() {
+		defaultAvatar = origDefault
+		resetCaches()
+	}()
+
+	seedCachedTestHash(t, badHash, []byte("corrupt-user-avatar"))
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/avatar/"+badHash, nil)
+	avatarHandler(w, r)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("Expected 500 when both user and fallback avatars fail to decode, got %d", w.Code)
 	}
 }
