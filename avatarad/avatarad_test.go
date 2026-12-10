@@ -2894,7 +2894,7 @@ func TestApplyRuntimeConfigValidation(t *testing.T) {
 	}
 }
 
-func TestReadyzHandler(t *testing.T) {
+func TestReadyzHandlerUnready(t *testing.T) {
 	prevSnap := ldapCache.Load()
 	prevMaxTime := maxTime
 	t.Cleanup(func() {
@@ -2941,11 +2941,23 @@ func TestReadyzHandler(t *testing.T) {
 	if wStale.Code != http.StatusServiceUnavailable {
 		t.Errorf("Expected 503 when snapshot is stale, got %d", wStale.Code)
 	}
+}
 
+func TestReadyzHandlerReady(t *testing.T) {
+	prevSnap := ldapCache.Load()
+	prevMaxTime := maxTime
+	t.Cleanup(func() {
+		ldapCache.Store(prevSnap)
+		maxTime = prevMaxTime
+	})
+
+	maxTime = defaultCacheTTL
 	ldapCache.Store(&ldapSnapshot{
 		entries:   map[string]avatar{},
 		updatedAt: time.Now(),
 	})
+
+	rGet := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil)
 	wReady := httptest.NewRecorder()
 	readyzHandler(wReady, rGet)
 	if wReady.Code != http.StatusOK || wReady.Body.String() != healthzBody {
@@ -2953,6 +2965,7 @@ func TestReadyzHandler(t *testing.T) {
 			healthzBody, wReady.Code, wReady.Body.String())
 	}
 
+	rHead := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/readyz", nil)
 	wReadyHead := httptest.NewRecorder()
 	readyzHandler(wReadyHead, rHead)
 	if wReadyHead.Code != http.StatusOK || wReadyHead.Body.Len() != 0 {
@@ -2963,7 +2976,7 @@ func TestReadyzHandler(t *testing.T) {
 	readyzHandler(fwReady, rGet)
 }
 
-func TestMetricsHandlerAndCacheStats(t *testing.T) {
+func TestMetricsHandler(t *testing.T) {
 	prevEnabled := cfg.MetricsEndpointEnabled
 	prevSnap := ldapCache.Load()
 	t.Cleanup(func() {
@@ -3021,7 +3034,9 @@ func TestMetricsHandlerAndCacheStats(t *testing.T) {
 
 	fw := &failResponseWriter{header: make(http.Header)}
 	metricsHandler(fw, rGet)
+}
 
+func TestShardedCacheStatsAndReconfigure(t *testing.T) {
 	c := newShardedCache(32, 1024, 512)
 	c.set(cacheKey{hash: "h1", size: 80}, cacheItem{data: make([]byte, 200), expiresAt: time.Now().Add(time.Minute)})
 	c.set(cacheKey{hash: "h2", size: 80}, cacheItem{data: make([]byte, 200), expiresAt: time.Now().Add(time.Minute)})

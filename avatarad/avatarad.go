@@ -32,33 +32,34 @@ import (
 )
 
 type config struct {
-	CAcrtFile              string        `env:"LDAP_SSL_CACERT_FILE"`
-	LdapServerFQDN         string        `env:"LDAP_SERVER_FQDN,required"`
-	LdapPort               int           `env:"LDAP_PORT"                   envDefault:"636"`
-	LdapSSL                bool          `env:"LDAP_SSL"                    envDefault:"true"`
-	LdapTLS                bool          `env:"LDAP_TLS"                    envDefault:"false"`
-	LdapVerifyCert         bool          `env:"LDAP_VERIFY_CERT"            envDefault:"true"`
-	LdapBindUser           string        `env:"LDAP_BIND_USER,required"`
-	LdapBindPasswd         string        `env:"LDAP_BIND_PASSWORD,required"`
-	LdapUserBase           string        `env:"LDAP_USER_BASE,required"`
-	LdapUserFilter         string        `env:"LDAP_USER_FILTER"            envDefault:"(objectclass=inetOrgPerson)"`
-	LdapAvatarAttr         string        `env:"LDAP_AVATAR_ATTRIBUTE"       envDefault:"jpegPhoto"`
-	LdapEmailAttr          string        `env:"LDAP_EMAIL_ATTRIBUTE"        envDefault:"mail"`
-	GravatarEnabled        bool          `env:"GRAVATAR_ENABLED"            envDefault:"false"`
-	GravatarURL            string        `env:"GRAVATAR_URL"                envDefault:"https://secure.gravatar.com/avatar"`
-	GravatarRPS            int           `env:"GRAVATAR_RPS"                envDefault:"30"`
-	ListenAddr             string        `env:"LISTEN_ADDR"                 envDefault:":8080"`
-	AllowMD5               bool          `env:"ALLOW_MD5"                   envDefault:"true"`
-	VersionEndpointEnabled bool          `env:"VERSION_ENDPOINT_ENABLED"    envDefault:"true"`
-	MetricsEndpointEnabled bool          `env:"METRICS_ENDPOINT_ENABLED"    envDefault:"false"`
-	CacheTTL               time.Duration `env:"CACHE_TTL"                   envDefault:"30m"`
-	CacheMaxEntries        int           `env:"CACHE_MAX_ENTRIES"           envDefault:"4096"`
-	CacheMaxBytes          int           `env:"CACHE_MAX_BYTES"             envDefault:"67108864"`
-	MaxConcurrentRenders   int           `env:"MAX_CONCURRENT_RENDERS"      envDefault:"16"`
-	MaxConcurrentGravatar  int           `env:"MAX_CONCURRENT_GRAVATAR"     envDefault:"16"`
-	Debug                  bool          `env:"DEBUG"                       envDefault:"false"`
-	LogLevel               string        `env:"LOG_LEVEL"`
-	LogFormat              string        `env:"LOG_FORMAT"                  envDefault:"text"`
+	CAcrtFile              string `env:"LDAP_SSL_CACERT_FILE"`
+	LdapServerFQDN         string `env:"LDAP_SERVER_FQDN,required"`
+	LdapPort               int    `env:"LDAP_PORT"                   envDefault:"636"`
+	LdapSSL                bool   `env:"LDAP_SSL"                    envDefault:"true"`
+	LdapTLS                bool   `env:"LDAP_TLS"                    envDefault:"false"`
+	LdapVerifyCert         bool   `env:"LDAP_VERIFY_CERT"            envDefault:"true"`
+	LdapBindUser           string `env:"LDAP_BIND_USER,required"`
+	LdapBindPasswd         string `env:"LDAP_BIND_PASSWORD,required"`
+	LdapUserBase           string `env:"LDAP_USER_BASE,required"`
+	LdapUserFilter         string `env:"LDAP_USER_FILTER"            envDefault:"(objectclass=inetOrgPerson)"`
+	LdapAvatarAttr         string `env:"LDAP_AVATAR_ATTRIBUTE"       envDefault:"jpegPhoto"`
+	LdapEmailAttr          string `env:"LDAP_EMAIL_ATTRIBUTE"        envDefault:"mail"`
+	GravatarEnabled        bool   `env:"GRAVATAR_ENABLED"            envDefault:"false"`
+	GravatarURL            string `env:"GRAVATAR_URL"                envDefault:"https://secure.gravatar.com/avatar"`
+	GravatarRPS            int    `env:"GRAVATAR_RPS"                envDefault:"30"`
+	ListenAddr             string `env:"LISTEN_ADDR"                 envDefault:":8080"`
+	AllowMD5               bool   `env:"ALLOW_MD5"                   envDefault:"true"`
+	VersionEndpointEnabled bool   `env:"VERSION_ENDPOINT_ENABLED"    envDefault:"true"`
+	MetricsEndpointEnabled bool   `env:"METRICS_ENDPOINT_ENABLED"    envDefault:"false"`
+	Debug                  bool   `env:"DEBUG"                       envDefault:"false"`
+	LogLevel               string `env:"LOG_LEVEL"`
+	LogFormat              string `env:"LOG_FORMAT"                  envDefault:"text"`
+
+	CacheTTL              time.Duration `env:"CACHE_TTL"               envDefault:"30m"`
+	CacheMaxEntries       int           `env:"CACHE_MAX_ENTRIES"       envDefault:"4096"`
+	CacheMaxBytes         int           `env:"CACHE_MAX_BYTES"         envDefault:"67108864"`
+	MaxConcurrentRenders  int           `env:"MAX_CONCURRENT_RENDERS"  envDefault:"16"`
+	MaxConcurrentGravatar int           `env:"MAX_CONCURRENT_GRAVATAR" envDefault:"16"`
 }
 
 type service struct {
