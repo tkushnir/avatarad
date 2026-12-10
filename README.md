@@ -90,6 +90,17 @@ healthz (checks HTTP server liveness on `:8080` only; does not query the LDAP se
 OK
 ```
 
+readyz (checks that the LDAP avatar snapshot is loaded and within `CACHE_TTL`; returns `503 Service Unavailable` otherwise):
+```
+# curl -fsS http://192.168.1.1:8080/readyz; echo
+OK
+```
+
+metrics (opt-in Prometheus text exposition format, enabled via `METRICS_ENDPOINT_ENABLED=true`):
+```
+# curl -fsS http://192.168.1.1:8080/metrics
+```
+
 version:
 ```
 # curl -fsS http://192.168.1.1:8080/version
@@ -118,6 +129,12 @@ Currently the `avatarad` service is configured through environment variables. No
 - `LISTEN_ADDR` (optional, default: `:8080`) – HTTP listen address (e.g. `127.0.0.1:8080`)
 - `ALLOW_MD5` (optional, default: `true`) – whether legacy MD5 e-mail hashes are accepted (set to `false` to enforce SHA-256 only)
 - `VERSION_ENDPOINT_ENABLED` (optional, default: `true`) – whether `/version` endpoint is enabled (set to `false` to return `404`)
+- `METRICS_ENDPOINT_ENABLED` (optional, default: `false`) – whether `/metrics` Prometheus endpoint is enabled (returns `404` when `false`)
+- `CACHE_TTL` (optional, default: `30m`) – TTL for in-memory caches and freshness threshold for `/readyz` (background LDAP refresh runs every `CACHE_TTL / 2`)
+- `CACHE_MAX_ENTRIES` (optional, default: `4096`) – maximum number of entries in each bounded in-memory LRU cache
+- `CACHE_MAX_BYTES` (optional, default: `67108864`) – maximum memory size in bytes for `renderCache` and `extCache` (default: 64 MiB)
+- `MAX_CONCURRENT_RENDERS` (optional, default: `16`) – maximum number of concurrent image decode/resize/encode operations
+- `MAX_CONCURRENT_GRAVATAR` (optional, default: `16`) – maximum number of concurrent outbound HTTP requests to Gravatar
 - `LOG_LEVEL` (optional, default: `info`, or `debug` when `DEBUG=true` and `LOG_LEVEL` is unset) – structured log level written to `stderr` (`debug`, `info`, `warn`, `error`)
 - `LOG_FORMAT` (optional, default: `text`) – structured log output format (`text` or `json`)
 - `DEBUG` (optional, default: `false`) – backward-compatible shorthand to enable `debug` log level (verbose per-request cache trace logging to `stderr`) when `LOG_LEVEL` is not explicitly set

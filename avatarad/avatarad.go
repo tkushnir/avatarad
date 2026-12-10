@@ -32,27 +32,33 @@ import (
 )
 
 type config struct {
-	CAcrtFile              string `env:"LDAP_SSL_CACERT_FILE"`
-	LdapServerFQDN         string `env:"LDAP_SERVER_FQDN,required"`
-	LdapPort               int    `env:"LDAP_PORT"                   envDefault:"636"`
-	LdapSSL                bool   `env:"LDAP_SSL"                    envDefault:"true"`
-	LdapTLS                bool   `env:"LDAP_TLS"                    envDefault:"false"`
-	LdapVerifyCert         bool   `env:"LDAP_VERIFY_CERT"            envDefault:"true"`
-	LdapBindUser           string `env:"LDAP_BIND_USER,required"`
-	LdapBindPasswd         string `env:"LDAP_BIND_PASSWORD,required"`
-	LdapUserBase           string `env:"LDAP_USER_BASE,required"`
-	LdapUserFilter         string `env:"LDAP_USER_FILTER"            envDefault:"(objectclass=inetOrgPerson)"`
-	LdapAvatarAttr         string `env:"LDAP_AVATAR_ATTRIBUTE"       envDefault:"jpegPhoto"`
-	LdapEmailAttr          string `env:"LDAP_EMAIL_ATTRIBUTE"        envDefault:"mail"`
-	GravatarEnabled        bool   `env:"GRAVATAR_ENABLED"            envDefault:"false"`
-	GravatarURL            string `env:"GRAVATAR_URL"                envDefault:"https://secure.gravatar.com/avatar"`
-	GravatarRPS            int    `env:"GRAVATAR_RPS"                envDefault:"30"`
-	ListenAddr             string `env:"LISTEN_ADDR"                 envDefault:":8080"`
-	AllowMD5               bool   `env:"ALLOW_MD5"                   envDefault:"true"`
-	VersionEndpointEnabled bool   `env:"VERSION_ENDPOINT_ENABLED"    envDefault:"true"`
-	Debug                  bool   `env:"DEBUG"                       envDefault:"false"`
-	LogLevel               string `env:"LOG_LEVEL"`
-	LogFormat              string `env:"LOG_FORMAT"                  envDefault:"text"`
+	CAcrtFile              string        `env:"LDAP_SSL_CACERT_FILE"`
+	LdapServerFQDN         string        `env:"LDAP_SERVER_FQDN,required"`
+	LdapPort               int           `env:"LDAP_PORT"                   envDefault:"636"`
+	LdapSSL                bool          `env:"LDAP_SSL"                    envDefault:"true"`
+	LdapTLS                bool          `env:"LDAP_TLS"                    envDefault:"false"`
+	LdapVerifyCert         bool          `env:"LDAP_VERIFY_CERT"            envDefault:"true"`
+	LdapBindUser           string        `env:"LDAP_BIND_USER,required"`
+	LdapBindPasswd         string        `env:"LDAP_BIND_PASSWORD,required"`
+	LdapUserBase           string        `env:"LDAP_USER_BASE,required"`
+	LdapUserFilter         string        `env:"LDAP_USER_FILTER"            envDefault:"(objectclass=inetOrgPerson)"`
+	LdapAvatarAttr         string        `env:"LDAP_AVATAR_ATTRIBUTE"       envDefault:"jpegPhoto"`
+	LdapEmailAttr          string        `env:"LDAP_EMAIL_ATTRIBUTE"        envDefault:"mail"`
+	GravatarEnabled        bool          `env:"GRAVATAR_ENABLED"            envDefault:"false"`
+	GravatarURL            string        `env:"GRAVATAR_URL"                envDefault:"https://secure.gravatar.com/avatar"`
+	GravatarRPS            int           `env:"GRAVATAR_RPS"                envDefault:"30"`
+	ListenAddr             string        `env:"LISTEN_ADDR"                 envDefault:":8080"`
+	AllowMD5               bool          `env:"ALLOW_MD5"                   envDefault:"true"`
+	VersionEndpointEnabled bool          `env:"VERSION_ENDPOINT_ENABLED"    envDefault:"true"`
+	MetricsEndpointEnabled bool          `env:"METRICS_ENDPOINT_ENABLED"    envDefault:"false"`
+	CacheTTL               time.Duration `env:"CACHE_TTL"                   envDefault:"30m"`
+	CacheMaxEntries        int           `env:"CACHE_MAX_ENTRIES"           envDefault:"4096"`
+	CacheMaxBytes          int           `env:"CACHE_MAX_BYTES"             envDefault:"67108864"`
+	MaxConcurrentRenders   int           `env:"MAX_CONCURRENT_RENDERS"      envDefault:"16"`
+	MaxConcurrentGravatar  int           `env:"MAX_CONCURRENT_GRAVATAR"     envDefault:"16"`
+	Debug                  bool          `env:"DEBUG"                       envDefault:"false"`
+	LogLevel               string        `env:"LOG_LEVEL"`
+	LogFormat              string        `env:"LOG_FORMAT"                  envDefault:"text"`
 }
 
 type service struct {
@@ -105,6 +111,7 @@ const (
 	cspValue                 = "default-src 'none'; frame-ancestors 'none'"
 	defaultAvatarSize        = 80
 	defaultCacheHash         = "default"
+	defaultCacheTTL          = 30 * time.Minute
 	defaultGravatarRPS       = 30
 	defaultIdleTimeout       = 60
 	defaultJpegQuality       = 90
@@ -143,7 +150,10 @@ const (
 	minAvatarSize            = 1
 	minRefreshMs             = 50
 	noCacheControlValue      = "no-cache, no-store, no-transform, must-revalidate, private, max-age=0"
+	notReadyBody             = "NOT READY"
+	notReadyBodyLen          = "9"
 	periodicSkipDivisor      = 2
+	plainTextContentType     = "text/plain"
 	refreshDivisor           = 2
 	serverPort               = ":8080"
 	sfLDAPKey                = "ldap-refresh"
@@ -156,6 +166,11 @@ var (
 		ListenAddr:             serverPort,
 		AllowMD5:               true,
 		VersionEndpointEnabled: true,
+		CacheTTL:               defaultCacheTTL,
+		CacheMaxEntries:        defaultCacheMaxEntries,
+		CacheMaxBytes:          defaultCacheMaxBytes,
+		MaxConcurrentRenders:   maxConcurrentRenders,
+		MaxConcurrentGravatar:  maxConcurrentGravatar,
 	}
 	//go:embed media/default.jpg
 	defaultAvatar    []byte
@@ -451,6 +466,8 @@ func newService() *service {
 
 	mux.HandleFunc("/version", versionHandler)
 	mux.HandleFunc("/healthz", healthzHandler)
+	mux.HandleFunc("/readyz", readyzHandler)
+	mux.HandleFunc("/metrics", metricsHandler)
 	mux.HandleFunc("/avatar/", avatarHandler)
 
 	addr := cfg.ListenAddr
@@ -560,15 +577,48 @@ func runWithContext(ctx context.Context, svc *service) error {
 	}
 }
 
-func runMain() error {
-	maxTime, _ = time.ParseDuration("30m")
+func applyRuntimeConfig() error {
+	if cfg.CacheTTL <= 0 {
+		return errors.New("CACHE_TTL must be positive")
+	}
 
+	if cfg.CacheMaxEntries <= 0 {
+		return errors.New("CACHE_MAX_ENTRIES must be positive")
+	}
+
+	if cfg.CacheMaxBytes <= 0 {
+		return errors.New("CACHE_MAX_BYTES must be positive")
+	}
+
+	if cfg.MaxConcurrentRenders <= 0 {
+		return errors.New("MAX_CONCURRENT_RENDERS must be positive")
+	}
+
+	if cfg.MaxConcurrentGravatar <= 0 {
+		return errors.New("MAX_CONCURRENT_GRAVATAR must be positive")
+	}
+
+	maxTime = cfg.CacheTTL
+	extCache.reconfigure(cfg.CacheMaxEntries, cfg.CacheMaxBytes, defaultMaxItemBytes)
+	extNegCache.reconfigure(cfg.CacheMaxEntries, defaultNegCacheMaxMem, defaultMaxItemBytes)
+	renderCache.reconfigure(cfg.CacheMaxEntries, cfg.CacheMaxBytes, defaultMaxItemBytes)
+	gravatarSem = make(chan struct{}, cfg.MaxConcurrentGravatar)
+	renderSem = make(chan struct{}, cfg.MaxConcurrentRenders)
+
+	return nil
+}
+
+func runMain() error {
 	if err := env.Parse(&cfg); err != nil {
 		return fmt.Errorf("reading configuration: %w", err)
 	}
 
 	if err := configureLogger(os.Stderr); err != nil {
 		return fmt.Errorf("configuring logger: %w", err)
+	}
+
+	if err := applyRuntimeConfig(); err != nil {
+		return fmt.Errorf("applying runtime configuration: %w", err)
 	}
 
 	if cfg.GravatarEnabled {
@@ -651,7 +701,7 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set(contentType, "text/plain")
+	w.Header().Set(contentType, plainTextContentType)
 	w.Header().Set("Content-Length", healthzBodyLen)
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
@@ -661,6 +711,58 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := io.WriteString(w, healthzBody); err != nil {
 		currentLogger().Error("failed to write healthz response", logKeyError, err)
+	}
+}
+
+func isLDAPSnapshotReady(now time.Time) bool {
+	snap := ldapCache.Load()
+	if snap == nil {
+		return false
+	}
+
+	if maxTime > 0 && now.Sub(snap.updatedAt) > maxTime {
+		return false
+	}
+
+	return true
+}
+
+func readyzHandler(w http.ResponseWriter, r *http.Request) {
+	if w == nil || r == nil {
+		return
+	}
+
+	writeNoCacheHeaders(w)
+	writeSecurityHeaders(w)
+
+	if !ensureReadMethod(w, r) {
+		return
+	}
+
+	w.Header().Set(contentType, plainTextContentType)
+	if !isLDAPSnapshotReady(time.Now()) {
+		w.Header().Set("Content-Length", notReadyBodyLen)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method == http.MethodHead {
+			return
+		}
+
+		if _, err := io.WriteString(w, notReadyBody); err != nil {
+			currentLogger().Error("failed to write readyz response", logKeyError, err)
+		}
+
+		return
+	}
+
+	w.Header().Set("Content-Length", healthzBodyLen)
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+
+		return
+	}
+
+	if _, err := io.WriteString(w, healthzBody); err != nil {
+		currentLogger().Error("failed to write readyz response", logKeyError, err)
 	}
 }
 
@@ -830,12 +932,20 @@ func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, gravatarStatu
 
 	req.Header.Set("Accept", acceptHeaderValue)
 
+	metrics.gravatarRequests.Add(1)
 	res, err := gravatarClient.Do(req) // #nosec G704
 	if err != nil {
+		metrics.gravatarErrors.Add(1)
+
 		return nil, gravatarTransientErr
 	}
 
-	return classifyGravatarHeadAndRead(res)
+	data, status := classifyGravatarHeadAndRead(res)
+	if status == gravatarTransientErr {
+		metrics.gravatarErrors.Add(1)
+	}
+
+	return data, status
 }
 
 func ensureFreshLDAPSnapshot(ctx context.Context) *ldapSnapshot {
@@ -948,10 +1058,14 @@ func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool, bool) {
 
 func lookupExtCache(extKey cacheKey, now time.Time) (extFetchResult, bool) {
 	if cached, ok := extCache.get(extKey, now); ok {
+		metrics.extCacheHits.Add(1)
+
 		return cachedExtResult(cached), true
 	}
 
 	if cached, ok := extNegCache.get(extKey, now); ok {
+		metrics.extNegCacheHits.Add(1)
+
 		return cachedExtResult(cached), true
 	}
 
@@ -990,6 +1104,7 @@ func doExternalFetch(ctx context.Context, cleanHash string, extKey cacheKey) (an
 	}
 
 	if !allowGravatarRequest(checkNow) {
+		metrics.gravatarRateLimited.Add(1)
 		debugLogPair(cleanHash, logMissGravatar)
 		debugLogPair(cleanHash, logDefault)
 
@@ -1327,9 +1442,12 @@ func doRenderAvatar(ctx context.Context, key cacheKey, av avatar, size int) (any
 
 	item, renderErr := renderAvatarBytes(sharedCtx, av, size, now)
 	if renderErr != nil {
+		metrics.renderErrors.Add(1)
+
 		return cacheItem{}, renderErr
 	}
 
+	metrics.rendersTotal.Add(1)
 	renderCache.set(key, item)
 
 	return item, nil
@@ -1371,8 +1489,12 @@ func getRenderedAvatar(ctx context.Context, hash string, size int) (cacheItem, e
 
 	key := cacheKey{hash: hash, size: size}
 	if cached, ok := renderCache.get(key, time.Now()); ok {
+		metrics.renderCacheHits.Add(1)
+
 		return cached, nil
 	}
+
+	metrics.renderCacheMisses.Add(1)
 
 	av, isDefault := getAvatar(ctx, hash)
 	if isDefault {

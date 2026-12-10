@@ -2832,3 +2832,207 @@ func TestLDAPRefreshContextCancellation(t *testing.T) {
 		t.Errorf("Expected canceled fillHashContext to return an error")
 	}
 }
+
+func TestApplyRuntimeConfigValidation(t *testing.T) {
+	prevCfg := cfg
+	prevMaxTime := maxTime
+	prevGravatarSem := gravatarSem
+	prevRenderSem := renderSem
+	t.Cleanup(func() {
+		cfg = prevCfg
+		maxTime = prevMaxTime
+		gravatarSem = prevGravatarSem
+		renderSem = prevRenderSem
+		extCache.reconfigure(defaultCacheMaxEntries, defaultCacheMaxBytes, defaultMaxItemBytes)
+		extNegCache.reconfigure(defaultCacheMaxEntries, defaultNegCacheMaxMem, defaultMaxItemBytes)
+		renderCache.reconfigure(defaultCacheMaxEntries, defaultCacheMaxBytes, defaultMaxItemBytes)
+	})
+
+	baseCfg := config{
+		CacheTTL:              10 * time.Minute,
+		CacheMaxEntries:       256,
+		CacheMaxBytes:         2 * mebibyte,
+		MaxConcurrentRenders:  4,
+		MaxConcurrentGravatar: 4,
+	}
+
+	cfg = baseCfg
+	if err := applyRuntimeConfig(); err != nil {
+		t.Fatalf("Expected valid runtime config to succeed, got %v", err)
+	}
+
+	if maxTime != baseCfg.CacheTTL || cap(renderSem) != baseCfg.MaxConcurrentRenders ||
+		cap(gravatarSem) != baseCfg.MaxConcurrentGravatar {
+		t.Errorf("Expected runtime config to update maxTime and semaphores")
+	}
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*config)
+	}{
+		{name: "zero ttl", mutate: func(c *config) { c.CacheTTL = 0 }},
+		{name: "zero max entries", mutate: func(c *config) { c.CacheMaxEntries = 0 }},
+		{name: "zero max bytes", mutate: func(c *config) { c.CacheMaxBytes = 0 }},
+		{name: "zero renders", mutate: func(c *config) { c.MaxConcurrentRenders = 0 }},
+		{name: "zero gravatar", mutate: func(c *config) { c.MaxConcurrentGravatar = 0 }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg = baseCfg
+			tc.mutate(&cfg)
+			if err := applyRuntimeConfig(); err == nil {
+				t.Errorf("Expected validation error for %s", tc.name)
+			}
+		})
+	}
+
+	setBaseLDAPTestEnv(t)
+	t.Setenv("CACHE_TTL", "0s")
+	if err := runMain(); err == nil {
+		t.Errorf("Expected runMain to fail on non-positive CACHE_TTL")
+	}
+}
+
+func TestReadyzHandler(t *testing.T) {
+	prevSnap := ldapCache.Load()
+	prevMaxTime := maxTime
+	t.Cleanup(func() {
+		ldapCache.Store(prevSnap)
+		maxTime = prevMaxTime
+	})
+
+	readyzHandler(nil, nil)
+
+	maxTime = defaultCacheTTL
+	ldapCache.Store(nil)
+
+	wPost := httptest.NewRecorder()
+	rPost := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/readyz", nil)
+	readyzHandler(wPost, rPost)
+	if wPost.Code != http.StatusMethodNotAllowed {
+		t.Errorf("Expected 405 for POST /readyz, got %d", wPost.Code)
+	}
+
+	wUnready := httptest.NewRecorder()
+	rGet := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil)
+	readyzHandler(wUnready, rGet)
+	if wUnready.Code != http.StatusServiceUnavailable || wUnready.Body.String() != notReadyBody {
+		t.Errorf("Expected 503 %q when snapshot is nil, got %d %q",
+			notReadyBody, wUnready.Code, wUnready.Body.String())
+	}
+
+	wUnreadyHead := httptest.NewRecorder()
+	rHead := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/readyz", nil)
+	readyzHandler(wUnreadyHead, rHead)
+	if wUnreadyHead.Code != http.StatusServiceUnavailable || wUnreadyHead.Body.Len() != 0 {
+		t.Errorf("Expected 503 with empty body for HEAD /readyz, got %d", wUnreadyHead.Code)
+	}
+
+	fwUnready := &failResponseWriter{header: make(http.Header)}
+	readyzHandler(fwUnready, rGet)
+
+	ldapCache.Store(&ldapSnapshot{
+		entries:   map[string]avatar{},
+		updatedAt: time.Now().Add(-2 * defaultCacheTTL),
+	})
+	wStale := httptest.NewRecorder()
+	readyzHandler(wStale, rGet)
+	if wStale.Code != http.StatusServiceUnavailable {
+		t.Errorf("Expected 503 when snapshot is stale, got %d", wStale.Code)
+	}
+
+	ldapCache.Store(&ldapSnapshot{
+		entries:   map[string]avatar{},
+		updatedAt: time.Now(),
+	})
+	wReady := httptest.NewRecorder()
+	readyzHandler(wReady, rGet)
+	if wReady.Code != http.StatusOK || wReady.Body.String() != healthzBody {
+		t.Errorf("Expected 200 %q when snapshot is fresh, got %d %q",
+			healthzBody, wReady.Code, wReady.Body.String())
+	}
+
+	wReadyHead := httptest.NewRecorder()
+	readyzHandler(wReadyHead, rHead)
+	if wReadyHead.Code != http.StatusOK || wReadyHead.Body.Len() != 0 {
+		t.Errorf("Expected 200 with empty body for HEAD /readyz, got %d", wReadyHead.Code)
+	}
+
+	fwReady := &failResponseWriter{header: make(http.Header)}
+	readyzHandler(fwReady, rGet)
+}
+
+func TestMetricsHandlerAndCacheStats(t *testing.T) {
+	prevEnabled := cfg.MetricsEndpointEnabled
+	prevSnap := ldapCache.Load()
+	t.Cleanup(func() {
+		cfg.MetricsEndpointEnabled = prevEnabled
+		ldapCache.Store(prevSnap)
+	})
+
+	metricsHandler(nil, nil)
+
+	cfg.MetricsEndpointEnabled = false
+	wDisabled := httptest.NewRecorder()
+	rGet := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil)
+	metricsHandler(wDisabled, rGet)
+	if wDisabled.Code != http.StatusNotFound {
+		t.Errorf("Expected 404 when metrics endpoint disabled, got %d", wDisabled.Code)
+	}
+
+	cfg.MetricsEndpointEnabled = true
+	wPost := httptest.NewRecorder()
+	rPost := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/metrics", nil)
+	metricsHandler(wPost, rPost)
+	if wPost.Code != http.StatusMethodNotAllowed {
+		t.Errorf("Expected 405 for POST /metrics, got %d", wPost.Code)
+	}
+
+	ldapCache.Store(&ldapSnapshot{
+		entries:   map[string]avatar{"a": {Image: []byte("img")}},
+		updatedAt: time.Now(),
+	})
+
+	wOK := httptest.NewRecorder()
+	metricsHandler(wOK, rGet)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for GET /metrics, got %d", wOK.Code)
+	}
+
+	body := wOK.Body.String()
+	for _, want := range []string{
+		"avatarad_render_cache_hits_total",
+		"avatarad_ldap_entries 1",
+		"avatarad_ldap_last_update_timestamp_seconds",
+		"avatarad_render_cache_entries",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("Expected metrics output to contain %q", want)
+		}
+	}
+
+	wHead := httptest.NewRecorder()
+	rHead := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/metrics", nil)
+	metricsHandler(wHead, rHead)
+	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 {
+		t.Errorf("Expected 200 with empty body for HEAD /metrics, got %d", wHead.Code)
+	}
+
+	fw := &failResponseWriter{header: make(http.Header)}
+	metricsHandler(fw, rGet)
+
+	c := newShardedCache(32, 1024, 512)
+	c.set(cacheKey{hash: "h1", size: 80}, cacheItem{data: make([]byte, 200), expiresAt: time.Now().Add(time.Minute)})
+	c.set(cacheKey{hash: "h2", size: 80}, cacheItem{data: make([]byte, 200), expiresAt: time.Now().Add(time.Minute)})
+	entries, totalBytes := c.stats()
+	if entries != 2 || totalBytes < 400 {
+		t.Errorf("Expected 2 entries and >=400 bytes, got %d entries and %d bytes", entries, totalBytes)
+	}
+
+	c.reconfigure(16, 16, 512)
+	entriesAfter, _ := c.stats()
+	if entriesAfter != 0 {
+		t.Errorf("Expected reconfigure with tiny byte limit to evict entries, got %d", entriesAfter)
+	}
+}

@@ -127,6 +127,27 @@ func (c *shardedCache) clear() {
 	}
 }
 
+func (c *shardedCache) reconfigure(maxEntries, maxBytes, maxItemBytes int) {
+	entriesPerShard := max(1, maxEntries/numCacheShards)
+	bytesPerShard := max(1, maxBytes/numCacheShards)
+
+	for i := range c.shards {
+		c.shards[i].reconfigure(entriesPerShard, bytesPerShard, maxItemBytes)
+	}
+}
+
+func (c *shardedCache) stats() (int, int) {
+	totalEntries := 0
+	totalBytes := 0
+	for i := range c.shards {
+		e, b := c.shards[i].stats()
+		totalEntries += e
+		totalBytes += b
+	}
+
+	return totalEntries, totalBytes
+}
+
 func (s *cacheShard) unlink(n *lruNode) {
 	n.prev.next = n.next
 	n.next.prev = n.prev
@@ -252,6 +273,26 @@ func (s *cacheShard) clear() {
 	s.root.next = &s.root
 	s.root.prev = &s.root
 	s.curBytes = 0
+}
+
+func (s *cacheShard) reconfigure(maxEntries, maxBytes, maxItemBytes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.maxEntries = maxEntries
+	s.maxBytes = maxBytes
+	s.maxItemSize = maxItemBytes
+
+	for len(s.items) > s.maxEntries || s.curBytes > s.maxBytes {
+		s.removeNode(s.root.prev)
+	}
+}
+
+func (s *cacheShard) stats() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return len(s.items), s.curBytes
 }
 
 func entryBytes(key cacheKey, item cacheItem) int {

@@ -415,6 +415,8 @@ func fillHashContext(ctx context.Context) error {
 	if err := streamLDAPEntries(ctx, func(entry *ldap.Entry) {
 		indexLDAPEntryWithPrev(entry, prev, next, now)
 	}); err != nil {
+		metrics.ldapRefreshErrors.Add(1)
+
 		return err
 	}
 
@@ -422,6 +424,7 @@ func fillHashContext(ctx context.Context) error {
 		entries:   next,
 		updatedAt: now,
 	})
+	metrics.ldapRefreshTotal.Add(1)
 	invalidateLDAPRenderCache(prev, next)
 
 	return nil
