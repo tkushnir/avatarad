@@ -118,11 +118,13 @@ Currently the `avatarad` service is configured through environment variables. No
 - `LISTEN_ADDR` (optional, default: `:8080`) – HTTP listen address (e.g. `127.0.0.1:8080`)
 - `ALLOW_MD5` (optional, default: `true`) – whether legacy MD5 e-mail hashes are accepted (set to `false` to enforce SHA-256 only)
 - `VERSION_ENDPOINT_ENABLED` (optional, default: `true`) – whether `/version` endpoint is enabled (set to `false` to return `404`)
-- `DEBUG` (optional, default: `false`) – enable verbose per-request cache trace logging to `stderr`
+- `LOG_LEVEL` (optional, default: `info`, or `debug` when `DEBUG=true` and `LOG_LEVEL` is unset) – structured log level written to `stderr` (`debug`, `info`, `warn`, `error`)
+- `LOG_FORMAT` (optional, default: `text`) – structured log output format (`text` or `json`)
+- `DEBUG` (optional, default: `false`) – backward-compatible shorthand to enable `debug` log level (verbose per-request cache trace logging to `stderr`) when `LOG_LEVEL` is not explicitly set
 
 ## how it works
 
-- **Startup, background refresh & LDAP errors:** On startup, `avatarad` synchronously connects to the LDAP server and preloads user avatars into an immutable in-memory snapshot (`atomic.Pointer` for lock-free reads). If the initial LDAP connection, bind, or search fails at startup, the service terminates immediately. While running, a background worker periodically refreshes the LDAP snapshot (every 15 minutes) without blocking HTTP traffic; transient LDAP errors are recovered without stopping the daemon.
+- **Startup, logging, background refresh & LDAP errors:** On startup, `avatarad` validates configuration, initializes structured logging (`log/slog` to `stderr`), and synchronously connects to the LDAP server to preload user avatars into an immutable in-memory snapshot (`atomic.Pointer` for lock-free reads). If configuration validation, initial LDAP loading, or HTTP server startup fails, the error is logged without a panic stack trace and the process exits with status code `1`. While running, a background worker periodically refreshes the LDAP snapshot (every 15 minutes) without blocking HTTP traffic; transient LDAP errors are recovered without stopping the daemon. On `SIGINT` or `SIGTERM`, the service performs a graceful shutdown.
 - **Lookup order:**
   1. Look up the pre-rendered `(hash, size)` response in the sharded in-memory LRU cache (bounded to 4096 entries / 64 MiB).
   2. On a render-cache miss (coalesced via `singleflight`), look up the userpic in the lock-free LDAP snapshot (indexed by both MD5 and SHA-256 hashes of `LDAP_EMAIL_ATTRIBUTE`).
