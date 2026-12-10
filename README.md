@@ -80,7 +80,7 @@ After that you could access the URL in your browser (change the IP-address):
 http://192.168.1.1:8080/avatar/00000000000000000000000000000000?s=200
 ```
 
-If you need to access the `avatarad` service with SSL (HTTPS), you should use proxy service (nginx, ha-proxy, traefik or similar). No support for incoming HTTPS is planned in the `avatarad` service (it always listens on HTTP `:8080`).
+If you need to access the `avatarad` service with SSL (HTTPS), you should use proxy service (nginx, ha-proxy, traefik or similar). No support for incoming HTTPS is planned in the `avatarad` service (it listens on HTTP, defaulting to `:8080`, configurable via `LISTEN_ADDR`).
 
 Currently there are some neat features supported:
 
@@ -104,7 +104,7 @@ metrics (opt-in Prometheus text exposition format, enabled via `METRICS_ENDPOINT
 version:
 ```
 # curl -fsS http://192.168.1.1:8080/version
-{"version":"0.6.0.15"}
+{"version":"1.0.0"}
 ```
 
 ## available options
@@ -141,13 +141,13 @@ Currently the `avatarad` service is configured through environment variables. No
 
 ## how it works
 
-- **Startup, logging, background refresh & LDAP errors:** On startup, `avatarad` validates configuration, initializes structured logging (`log/slog` to `stderr`), and synchronously connects to the LDAP server to preload user avatars into an immutable in-memory snapshot (`atomic.Pointer` for lock-free reads). If configuration validation, initial LDAP loading, or HTTP server startup fails, the error is logged without a panic stack trace and the process exits with status code `1`. While running, a background worker periodically refreshes the LDAP snapshot (every 15 minutes) without blocking HTTP traffic; transient LDAP errors are recovered without stopping the daemon. On `SIGINT` or `SIGTERM`, the service performs a graceful shutdown.
+- **Startup, logging, background refresh & LDAP errors:** On startup, `avatarad` validates configuration, initializes structured logging (`log/slog` to `stderr`), and synchronously connects to the LDAP server to preload user avatars into an immutable in-memory snapshot (`atomic.Pointer` for lock-free reads). If configuration validation, initial LDAP loading, or HTTP server startup fails, the error is logged without a panic stack trace and the process exits with status code `1`. While running, a background worker periodically refreshes the LDAP snapshot (every `CACHE_TTL / 2`, 15 minutes by default) without blocking HTTP traffic; transient LDAP errors are recovered without stopping the daemon. On `SIGINT` or `SIGTERM`, the service performs a graceful shutdown.
 - **Lookup order:**
-  1. Look up the pre-rendered `(hash, size)` response in the sharded in-memory LRU cache (bounded to 4096 entries / 64 MiB).
+  1. Look up the pre-rendered `(hash, size)` response in the sharded in-memory LRU cache (bounded by `CACHE_MAX_ENTRIES` / `CACHE_MAX_BYTES`, default 4096 entries / 64 MiB).
   2. On a render-cache miss (coalesced via `singleflight`), look up the userpic in the lock-free LDAP snapshot (indexed by both MD5 and SHA-256 hashes of `LDAP_EMAIL_ATTRIBUTE`).
   3. If the userpic is not in LDAP and `GRAVATAR_ENABLED=true`, `avatarad` requests it from `GRAVATAR_URL` (coalesced via `singleflight`, using a pooled HTTP client with a 3-second timeout).
   4. If Gravatar is disabled (`GRAVATAR_ENABLED=false`) or does not have an avatar for the hash, the built-in default avatar is used.
-- **In-memory cache, 30-minute TTL & HTTP caching:** Source avatars (from LDAP, Gravatar, and negative-cached default avatars) and rendered `(hash, size)` responses are cached **in memory only** (never written to disk) in bounded LRU structures with a **30-minute TTL**. Responses include `ETag` and `Cache-Control: public, max-age=1800` headers and support `If-None-Match` (`304 Not Modified`) as well as `GET` and `HEAD` requests.
+- **In-memory cache, configurable TTL & HTTP caching:** Source avatars (from LDAP, Gravatar, and negative-cached default avatars) and rendered `(hash, size)` responses are cached **in memory only** (never written to disk) in bounded LRU structures with a configurable TTL (`CACHE_TTL`, default **30 minutes**). Responses include `ETag` and `Cache-Control: public, max-age=1800` headers and support `If-None-Match` (`304 Not Modified`) as well as `GET` and `HEAD` requests.
 - **Image formats:** Only **JPEG** and **PNG** images are supported (other formats such as GIF or WebP will fail decoding). An extension in the request URL (such as `.jpg` or `.png`) does not convert the image format — the response `Content-Type` (`image/jpeg` or `image/png`) always matches the source image format.
 
 ## security recommendations
@@ -155,4 +155,31 @@ Currently the `avatarad` service is configured through environment variables. No
 - **Least-privilege LDAP account:** Use a dedicated read-only service DN with read access restricted solely to `LDAP_EMAIL_ATTRIBUTE` and `LDAP_AVATAR_ATTRIBUTE` under `LDAP_USER_BASE` (never use an LDAP admin DN).
 - **Secret handling:** Provide `LDAP_BIND_PASSWORD` via a `0600` `--env-file` or orchestrator secret mechanism rather than passing `-e LDAP_BIND_PASSWORD=...` on the command line or committing passwords to compose files.
 - **Network exposure & user enumeration:** Gravatar-compatible `/avatar/<hash>` endpoints are unauthenticated by design. Expose `avatarad` only on an internal network or behind a TLS-terminating reverse proxy with rate limiting (binding to `127.0.0.1:8080` when co-located with a proxy).
-- **Container hardening:** The image runs as an unprivileged user (`avatarad`, UID `10001`) with `ca-certificates` installed and requires no writable filesystem — run with `--read-only`, `--cap-drop=ALL`, and `--security-opt=no-new-privileges`.
+- **Container hardening:** The multi-architecture image (`linux/amd64`, `linux/arm64`) runs as an unprivileged user (`avatarad`, UID `10001`) with `ca-certificates` installed and requires no writable filesystem — run with `--read-only`, `--cap-drop=ALL`, and `--security-opt=no-new-privileges`.
+
+## Microsoft Active Directory
+
+OpenLDAP is the primary CI-tested directory server for `avatarad` 1.0. Microsoft Active Directory is compatible via standard LDAPv3 paged searches (`page size = 500`, below AD's default `MaxPageSize = 1000`), using `thumbnailPhoto` as the avatar attribute:
+
+```shell
+docker run --rm \
+    --read-only \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges \
+    --env-file ./avatarad.env \
+    -e LDAP_SERVER_FQDN=ad.example.org \
+    -e LDAP_BIND_USER='CN=avatarad-ro,OU=ServiceAccounts,DC=example,DC=org' \
+    -e LDAP_USER_BASE='OU=Users,DC=example,DC=org' \
+    -e LDAP_USER_FILTER='(&(objectClass=user)(objectCategory=person))' \
+    -e LDAP_AVATAR_ATTRIBUTE=thumbnailPhoto \
+    -e LDAP_EMAIL_ATTRIBUTE=mail \
+    -p 127.0.0.1:8080:8080 \
+    timophey73/avatarad
+```
+
+## versioning & compatibility
+
+Starting with `v1.0.0`, `avatarad` follows [Semantic Versioning 2.0.0](https://semver.org/):
+- The HTTP API (`/avatar/<hash>`, `/healthz`, `/readyz`, `/version`, `/metrics`) and all documented environment variables are covered by backwards-compatibility guarantees within the `v1.x` release line.
+- Breaking changes to HTTP endpoints, default security posture, or environment variable names/semantics require a major version bump (`v2.0.0`).
+- See [CHANGELOG.md](CHANGELOG.md) for the full release history.

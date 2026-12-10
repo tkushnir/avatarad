@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-10
+
+### Added
+- Structured logging via Go standard library `log/slog` (`LOG_LEVEL` and `LOG_FORMAT`, with backwards-compatible `DEBUG=true` support).
+- Readiness probe endpoint `/readyz` verifying LDAP snapshot presence and freshness within `CACHE_TTL`.
+- Opt-in Prometheus metrics endpoint `/metrics` (`METRICS_ENDPOINT_ENABLED=true`) with zero external dependencies.
+- Configurable runtime parameters via environment variables: `CACHE_TTL`, `CACHE_MAX_ENTRIES`, `CACHE_MAX_BYTES`, `MAX_CONCURRENT_RENDERS`, `MAX_CONCURRENT_GRAVATAR`.
+- Multi-architecture container image builds (`linux/amd64`, `linux/arm64`) with OCI labels and dynamic `HEALTHCHECK` port handling.
+- Race detector (`-race`) enabled in Woodpecker CI test step.
+- Microsoft Active Directory configuration guide and SemVer `v1.x` compatibility policy in `README.md`.
+
+### Changed
+- Fatal startup and server errors now log cleanly without a panic stack trace and exit with status code `1`.
+- Tagged releases (`v*`) now embed clean SemVer versions in `/version` without the CI pipeline number suffix.
+- Optimized daemon memory footprint, LDAP paging & snapshot deduplication, hot-path query parsing, and buffer pooling.
+- Increased unit and integration test coverage of package `avatarad` to ≥ 98%.
+
+## [0.6.0] - 2026-12-09
+
+### Added
+- Graceful shutdown on `SIGINT` and `SIGTERM`.
+- Isolated negative cache and outbound token-bucket rate limiter (`GRAVATAR_RPS`) for Gravatar requests.
+- Automated Docker Hub image publishing workflow on `v*` git tags in Woodpecker CI.
+
+### Security
+- Hardened TLS (`MinVersion: TLS 1.2`), HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Content-Security-Policy`), and input hash validation.
+- Protected against DoS/OOM via bounded sharded LRU caches, image dimension/size limits, and concurrency semaphores.
+- Protected `singleflight` and negative Gravatar cache against caller context cancellation and transient upstream errors.
+- Hardened `Dockerfile` (unprivileged `avatarad` user, read-only container compatibility) and ephemeral CI test certificates.
+
+## [0.5.0] - 2026-12-08
+
+### Changed
+- Upgraded Go toolchain to `1.27.4`, Alpine base image to `3.25.0`, and `golangci-lint` to `v2.15.0`.
+- Replaced deprecated `nfnt/resize` with `golang.org/x/image/draw` (`CatmullRom`) for avatar resizing.
+- Optimized concurrency for high load (> 1000 RPS) using lock-free `atomic.Pointer` LDAP snapshots, sharded LRU caches, `singleflight`, and `ETag`/`If-None-Match` support.
