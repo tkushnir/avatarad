@@ -3037,7 +3037,7 @@ func TestMetricsHandler(t *testing.T) {
 }
 
 func TestShardedCacheStatsAndReconfigure(t *testing.T) {
-	c := newShardedCache(32, 1024, 512)
+	c := newShardedCache(32, numCacheShards*kibibyte, 512)
 	c.set(cacheKey{hash: "h1", size: 80}, cacheItem{data: make([]byte, 200), expiresAt: time.Now().Add(time.Minute)})
 	c.set(cacheKey{hash: "h2", size: 80}, cacheItem{data: make([]byte, 200), expiresAt: time.Now().Add(time.Minute)})
 	entries, totalBytes := c.stats()
