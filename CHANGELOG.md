@@ -41,3 +41,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgraded Go toolchain to `1.27.4`, Alpine base image to `3.25.0`, and `golangci-lint` to `v2.15.0`.
 - Replaced deprecated `nfnt/resize` with `golang.org/x/image/draw` (`CatmullRom`) for avatar resizing.
 - Optimized concurrency for high load (> 1000 RPS) using lock-free `atomic.Pointer` LDAP snapshots, sharded LRU caches, `singleflight`, and `ETag`/`If-None-Match` support.
+
+## [0.4.0] - 2025-04-11
+
+### Added
+- Support for SHA-256 hashes.
+- Caching of missing avatars when no avatar is found in LDAP or Gravatar.
+
+### Changed
+- Upgraded Go toolchain to `1.24.2` and `golangci-lint` to `v2.0.2`.
+- Updated `golangci-lint` configuration.
+
+## [0.3.1] - 2022-02-20
+
+### Changed
+- Improved test coverage.
+
+## [0.3.0] - 2022-02-20
+
+### Added
+- Support for PNG avatars with a transparent background when cached from Gravatar.
+- Automatic cache removal of a user's avatar when the user is removed from LDAP.
+- Automatic cache updates over time when an avatar changes in LDAP.
+- Concurrent request handling via mutex synchronization.
+
+## [0.2.0] - 2022-02-18
+
+### Added
+- Full compatibility with Gravatar URLs.
+- Avatar resizing.
+- Startup scan of LDAP to preload and cache all available avatars.
+- LDAP-first avatar lookup.
+- Avatar caching from Gravatar.
+- Hardcoded default fallback avatar when no avatar is found in LDAP or Gravatar.
