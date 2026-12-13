@@ -219,7 +219,7 @@ var (
 	maxTime          time.Duration
 	pkgVersion       string
 	epoch            = time.Unix(0, 0).Format(time.RFC1123)
-	errAvatarNotFound = errors.New("avatar not found")
+	errNotFound      = errors.New("avatar not found")
 	errRenderBusy    = errors.New("avatar render queue busy")
 )
 
@@ -1527,7 +1527,7 @@ func renderAndCache(ctx context.Context, cacheHash string, av avatar, size int) 
 
 func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams) (cacheItem, error) {
 	if query.defaultParam == defaultParam404 {
-		return cacheItem{}, errAvatarNotFound
+		return cacheItem{}, errNotFound
 	}
 
 	return renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, query.size)
@@ -1566,7 +1566,7 @@ func resolveAvatarItem(ctx context.Context, hash string, query avatarQueryParams
 		return item, http.StatusOK
 	}
 
-	if errors.Is(err, errAvatarNotFound) {
+	if errors.Is(err, errNotFound) {
 		return cacheItem{}, http.StatusNotFound
 	}
 
@@ -1577,7 +1577,7 @@ func resolveAvatarItem(ctx context.Context, hash string, query avatarQueryParams
 	currentLogger().Error("failed to render avatar", logKeyError, err)
 	fallback, fbErr := renderDefaultOrNotFound(ctx, query)
 	if fbErr != nil {
-		if errors.Is(fbErr, errAvatarNotFound) {
+		if errors.Is(fbErr, errNotFound) {
 			return cacheItem{}, http.StatusNotFound
 		}
 
