@@ -82,7 +82,7 @@ steps:
       - golangci-lint run -v
 
   - name: vulncheck
-    image: golang:1.27.4
+    image: golang:1.27.5
     environment:
       <<: *go_env
     commands:
@@ -104,7 +104,7 @@ steps:
         done
 
   - name: test
-    image: golang:1.27.4
+    image: golang:1.27.5
     environment:
       <<: [*ldap_env, *go_env]
       SSL_CERT_FILE: certfile
@@ -114,7 +114,7 @@ steps:
       - go test -v -race -coverprofile=coverage.out ./avatarad/...
 
   - name: build program
-    image: golang:1.27.4-alpine3.24
+    image: golang:1.27.5-alpine3.24
     environment:
       <<: *go_env
       CGO_ENABLED: "0"
