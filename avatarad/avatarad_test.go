@@ -2502,7 +2502,7 @@ func TestRenderEdgeCasesAndFallbackFailure(t *testing.T) {
 	resetCaches()
 	warmKey := cacheKey{hash: warmHash, size: defaultAvatarSize}
 	renderCache.set(warmKey, cacheItem{data: pngBytes, expiresAt: time.Now().Add(time.Minute)})
-	if _, err := doRenderAvatar(context.Background(), warmKey, avatar{}, defaultAvatarSize); err != nil {
+	if _, err := doRenderAvatar(context.Background(), warmKey, avatar{}); err != nil {
 		t.Errorf("Unexpected error on warm renderCache in doRenderAvatar: %v", err)
 	}
 
@@ -3220,5 +3220,220 @@ func TestAvatarHandlerForceDefault(t *testing.T) {
 		if tc.wantCT != "" && gotCT != tc.wantCT {
 			t.Errorf("%s %s: Content-Type = %q, want %q", tc.method, tc.target, gotCT, tc.wantCT)
 		}
+	}
+}
+
+func TestShardedCacheExtendedKeysAndInvalidation(t *testing.T) {
+	const (
+		maxEntries   = 64
+		maxBytes     = 4096
+		maxItem      = 128
+		hashA        = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+		hashB        = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+		defIdenticon = "identicon"
+		defInit      = "initials"
+		ratingR      = "r"
+		initAB       = "AB"
+		initCD       = "CD"
+		userName     = "Alice"
+	)
+
+	cache := newShardedCache(maxEntries, maxBytes, maxItem)
+	now := time.Now()
+	exp := now.Add(time.Minute)
+
+	cases := []struct {
+		key  cacheKey
+		body string
+	}{
+		{cacheKey{hash: hashA, size: defaultAvatarSize}, "v-base"},
+		{cacheKey{hash: hashA, size: defaultAvatarSize, defaultParam: defIdenticon}, "v-identicon"},
+		{cacheKey{hash: hashA, size: defaultAvatarSize, defaultParam: defInit, initials: initAB, name: userName}, "v-ab"},
+		{cacheKey{hash: hashA, size: defaultAvatarSize, defaultParam: defInit, initials: initCD, name: userName}, "v-cd"},
+		{cacheKey{hash: hashA, size: defaultAvatarSize, rating: ratingR}, "v-rating"},
+		{cacheKey{hash: hashA, size: defaultAvatarSize, format: strPng}, "v-png"},
+		{cacheKey{hash: hashA, size: defaultAvatarSize, format: strJpeg}, "v-jpg"},
+	}
+	otherKey := cacheKey{hash: hashB, size: defaultAvatarSize, defaultParam: defIdenticon}
+
+	for _, tc := range cases {
+		cache.set(tc.key, cacheItem{data: []byte(tc.body), updatedAt: now, expiresAt: exp})
+	}
+
+	cache.set(otherKey, cacheItem{data: []byte("v-other"), updatedAt: now, expiresAt: exp})
+
+	for _, tc := range cases {
+		got, ok := cache.get(tc.key, now)
+		if !ok || string(got.data) != tc.body {
+			t.Errorf("cache.get(%+v) = (%q, %v), want (%q, true)", tc.key, string(got.data), ok, tc.body)
+		}
+	}
+
+	cache.deleteByHash(hashA)
+
+	for _, tc := range cases {
+		if _, ok := cache.get(tc.key, now); ok {
+			t.Errorf("Expected deleteByHash to remove extended key %+v", tc.key)
+		}
+	}
+
+	entries, _ := cache.stats()
+	if _, ok := cache.get(otherKey, now); !ok || entries != 1 {
+		t.Errorf("Expected only unrelated hash entry to remain, got ok=%v entries=%d", ok, entries)
+	}
+}
+
+func TestShardedCacheOversizedExtendedKey(t *testing.T) {
+	const (
+		maxEntries = 16
+		maxBytes   = 256
+		maxItem    = 32
+		hashA      = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+	)
+
+	cache := newShardedCache(maxEntries, maxBytes, maxItem)
+	now := time.Now()
+	exp := now.Add(time.Minute)
+
+	oversizedKey := cacheKey{hash: hashA, size: defaultAvatarSize, name: strings.Repeat("n", maxItem)}
+	cache.set(oversizedKey, cacheItem{data: []byte("x"), updatedAt: now, expiresAt: exp})
+	if _, ok := cache.get(oversizedKey, now); ok {
+		t.Errorf("Expected item with oversized extended key field to be skipped")
+	}
+}
+
+func TestCacheKeySingleflightUniqueness(t *testing.T) {
+	const (
+		hashA = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+		hashB = "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3"
+	)
+
+	keys := []cacheKey{
+		{hash: hashA, size: defaultAvatarSize},
+		{hash: hashB, size: defaultAvatarSize},
+		{hash: hashA, size: rawAvatarKeySize},
+		{hash: hashA, size: defaultAvatarSize, defaultParam: "blank"},
+		{hash: hashA, size: defaultAvatarSize, defaultParam: "mp"},
+		{hash: hashA, size: defaultAvatarSize, rating: "g"},
+		{hash: hashA, size: defaultAvatarSize, initials: "AA"},
+		{hash: hashA, size: defaultAvatarSize, name: "Bob"},
+		{hash: hashA, size: defaultAvatarSize, format: strPng},
+		{hash: hashA, size: defaultAvatarSize, format: strJpeg},
+		{hash: hashA, size: defaultAvatarSize, initials: "x|y", name: "z"},
+		{hash: hashA, size: defaultAvatarSize, initials: "x", name: "y|z"},
+		{hash: hashA, size: defaultAvatarSize, initials: "p:q", name: "r"},
+		{hash: hashA, size: defaultAvatarSize, initials: "p", name: "q:r"},
+		{hash: hashA, size: defaultAvatarSize, initials: "u\x00v", name: "w"},
+		{hash: hashA, size: defaultAvatarSize, initials: "u", name: "v\x00w"},
+	}
+
+	seen := make(map[string]cacheKey, len(keys))
+	for _, k := range keys {
+		sf := k.singleflightKey()
+		if sf != k.singleflightKey() {
+			t.Fatalf("singleflightKey is not deterministic for %+v", k)
+		}
+
+		if prev, dup := seen[sf]; dup {
+			t.Errorf("singleflightKey collision %q between %+v and %+v", sf, prev, k)
+		}
+
+		seen[sf] = k
+	}
+}
+
+func TestRenderAndCacheExtendedKeys(t *testing.T) {
+	const (
+		targetHash = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+		defGen     = "monsterid"
+	)
+
+	prevMaxTime := maxTime
+	t.Cleanup(func() {
+		resetCaches()
+		maxTime = prevMaxTime
+	})
+
+	resetCaches()
+	maxTime = defaultCacheTTL
+
+	pngBytes := makeSmallTestPNG(t)
+	baseKey := cacheKey{hash: targetHash, size: defaultAvatarSize}
+	genKey := cacheKey{hash: targetHash, size: defaultAvatarSize, defaultParam: defGen}
+
+	gotBase, err := renderAndCache(context.Background(), baseKey, avatar{Image: pngBytes})
+	if err != nil || gotBase.contentType != mimePng {
+		t.Fatalf("renderAndCache baseKey = (%q, %v), want (%q, nil)", gotBase.contentType, err, mimePng)
+	}
+
+	gotGen, err := renderAndCache(context.Background(), genKey, avatar{Image: defaultAvatar})
+	if err != nil || gotGen.contentType != mimeJpeg {
+		t.Fatalf("renderAndCache genKey = (%q, %v), want (%q, nil)", gotGen.contentType, err, mimeJpeg)
+	}
+
+	now := time.Now()
+	if cachedBase, ok := renderCache.get(baseKey, now); !ok || cachedBase.contentType != mimePng {
+		t.Errorf("Expected baseKey to stay cached as PNG, got ok=%v ct=%q", ok, cachedBase.contentType)
+	}
+
+	if cachedGen, ok := renderCache.get(genKey, now); !ok || cachedGen.contentType != mimeJpeg {
+		t.Errorf("Expected genKey to stay cached as JPEG, got ok=%v ct=%q", ok, cachedGen.contentType)
+	}
+}
+
+func TestInvalidateLDAPCacheExtendedKeys(t *testing.T) {
+	const (
+		targetHash = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+		keepHash   = "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+		defGen     = "wavatar"
+		defInit    = "initials"
+		initXY     = "XY"
+	)
+
+	prevSnap := ldapCache.Load()
+	prevMaxTime := maxTime
+	t.Cleanup(func() {
+		resetCaches()
+		ldapCache.Store(prevSnap)
+		maxTime = prevMaxTime
+	})
+
+	resetCaches()
+	maxTime = defaultCacheTTL
+
+	pngBytes := makeSmallTestPNG(t)
+	now := time.Now()
+	exp := now.Add(time.Minute)
+	item := cacheItem{data: pngBytes, updatedAt: now, expiresAt: exp}
+
+	baseKey := cacheKey{hash: targetHash, size: defaultAvatarSize}
+	genKey := cacheKey{hash: targetHash, size: defaultAvatarSize, defaultParam: defGen}
+	extGenKey := cacheKey{hash: targetHash, size: rawAvatarKeySize, defaultParam: defInit, initials: initXY}
+	keepKey := cacheKey{hash: keepHash, size: defaultAvatarSize, defaultParam: defGen}
+
+	renderCache.set(baseKey, item)
+	renderCache.set(genKey, item)
+	extCache.set(extGenKey, item)
+	extNegCache.set(extGenKey, cacheItem{isDefault: true, updatedAt: now, expiresAt: exp})
+	renderCache.set(keepKey, item)
+
+	prev := &ldapSnapshot{entries: map[string]avatar{}, updatedAt: now}
+	next := map[string]avatar{targetHash: {Image: pngBytes, LastUpdate: now}}
+	invalidateLDAPRenderCache(prev, next)
+
+	for _, k := range []cacheKey{baseKey, genKey} {
+		if _, ok := renderCache.get(k, now); ok {
+			t.Errorf("Expected renderCache entry %+v to be invalidated", k)
+		}
+	}
+
+	_, hasExt := extCache.get(extGenKey, now)
+	_, hasNeg := extNegCache.get(extGenKey, now)
+	if hasExt || hasNeg {
+		t.Errorf("Expected extended extCache/extNegCache entries to be invalidated, got ext=%v neg=%v", hasExt, hasNeg)
+	}
+
+	if _, ok := renderCache.get(keepKey, now); !ok {
+		t.Errorf("Expected unrelated hash entry to remain in renderCache")
 	}
 }

@@ -1173,7 +1173,7 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 		return avatar{Image: defaultAvatar}, true
 	}
 
-	ch := sfFetch.DoChan(cleanHash, func() (any, error) {
+	ch := sfFetch.DoChan(extKey.singleflightKey(), func() (any, error) {
 		return doExternalFetch(ctx, cleanHash, extKey)
 	})
 
@@ -1474,7 +1474,7 @@ func renderAvatarBytes(ctx context.Context, av avatar, size int, now time.Time) 
 	}, nil
 }
 
-func doRenderAvatar(ctx context.Context, key cacheKey, av avatar, size int) (any, error) {
+func doRenderAvatar(ctx context.Context, key cacheKey, av avatar) (any, error) {
 	sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultWriteTimeout*time.Second)
 	defer cancel()
 
@@ -1483,7 +1483,7 @@ func doRenderAvatar(ctx context.Context, key cacheKey, av avatar, size int) (any
 		return cached, nil
 	}
 
-	item, renderErr := renderAvatarBytes(sharedCtx, av, size, now)
+	item, renderErr := renderAvatarBytes(sharedCtx, av, key.size, now)
 	if renderErr != nil {
 		metrics.renderErrors.Add(1)
 
@@ -1496,8 +1496,7 @@ func doRenderAvatar(ctx context.Context, key cacheKey, av avatar, size int) (any
 	return item, nil
 }
 
-func renderAndCache(ctx context.Context, cacheHash string, av avatar, size int) (cacheItem, error) {
-	key := cacheKey{hash: cacheHash, size: size}
+func renderAndCache(ctx context.Context, key cacheKey, av avatar) (cacheItem, error) {
 	if cached, ok := renderCache.get(key, time.Now()); ok {
 		return cached, nil
 	}
@@ -1506,9 +1505,8 @@ func renderAndCache(ctx context.Context, cacheHash string, av avatar, size int) 
 		return cacheItem{}, errRenderBusy
 	}
 
-	sfKey := cacheHash + ":" + strconv.Itoa(size)
-	ch := sfRender.DoChan(sfKey, func() (any, error) {
-		return doRenderAvatar(ctx, key, av, size)
+	ch := sfRender.DoChan(key.singleflightKey(), func() (any, error) {
+		return doRenderAvatar(ctx, key, av)
 	})
 
 	select {
@@ -1530,7 +1528,9 @@ func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams) (cach
 		return cacheItem{}, errNotFound
 	}
 
-	return renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, query.size)
+	key := cacheKey{hash: defaultCacheHash, size: query.size}
+
+	return renderAndCache(ctx, key, avatar{Image: defaultAvatar})
 }
 
 func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, error) {
@@ -1552,7 +1552,7 @@ func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams
 		return renderDefaultOrNotFound(ctx, query)
 	}
 
-	item, err := renderAndCache(ctx, hash, av, query.size)
+	item, err := renderAndCache(ctx, key, av)
 	if err != nil && !errors.Is(err, errRenderBusy) {
 		extCache.delete(cacheKey{hash: hash, size: rawAvatarKeySize})
 	}

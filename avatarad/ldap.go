@@ -395,9 +395,8 @@ func invalidateLDAPRenderCache(prev *ldapSnapshot, next map[string]avatar) {
 	for h := range next {
 		if _, existed := prev.entries[h]; !existed {
 			renderCache.deleteByHash(h)
-			extKey := cacheKey{hash: h, size: rawAvatarKeySize}
-			extCache.delete(extKey)
-			extNegCache.delete(extKey)
+			extCache.deleteByHash(h)
+			extNegCache.deleteByHash(h)
 		}
 	}
 }

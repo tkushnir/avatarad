@@ -5,14 +5,20 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"hash/maphash"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 type cacheKey struct {
-	hash string
-	size int
+	hash         string
+	size         int
+	defaultParam string
+	rating       string
+	initials     string
+	name         string
+	format       string
 }
 
 type cacheItem struct {
@@ -63,7 +69,30 @@ const (
 	defaultMaxItemBytes    = 4 * mebibyte
 	rawAvatarKeySize       = -1
 	etagPrefixBytes        = 16
+	sfDecimalBase          = 10
+	sfIntBufLen            = 20
+	sfKeyOverhead          = 32
 )
+
+func (k cacheKey) singleflightKey() string {
+	var (
+		b      strings.Builder
+		numBuf [sfIntBufLen]byte
+	)
+
+	b.Grow(len(k.hash) + len(k.defaultParam) + len(k.rating) + len(k.initials) +
+		len(k.name) + len(k.format) + sfKeyOverhead)
+	appendLengthPrefixed(&b, k.hash)
+	_, _ = b.Write(strconv.AppendInt(numBuf[:0], int64(k.size), sfDecimalBase))
+	_ = b.WriteByte('|')
+	appendLengthPrefixed(&b, k.defaultParam)
+	appendLengthPrefixed(&b, k.rating)
+	appendLengthPrefixed(&b, k.initials)
+	appendLengthPrefixed(&b, k.name)
+	appendLengthPrefixed(&b, k.format)
+
+	return b.String()
+}
 
 func newShardedCache(maxEntries, maxBytes, maxItemBytes int) *shardedCache {
 	entriesPerShard := max(1, maxEntries/numCacheShards)
@@ -88,11 +117,17 @@ func newShardedCache(maxEntries, maxBytes, maxItemBytes int) *shardedCache {
 func (c *shardedCache) shardFor(key cacheKey) *cacheShard {
 	var h maphash.Hash
 	h.SetSeed(c.seed)
-	_, _ = h.WriteString(key.hash)
+	writeKeyField(&h, key.hash)
 
 	var sizeBuf [sizeBytesLen]byte
 	binary.LittleEndian.PutUint32(sizeBuf[:], uint32(key.size)) // #nosec G115
 	_, _ = h.Write(sizeBuf[:])
+
+	writeKeyField(&h, key.defaultParam)
+	writeKeyField(&h, key.rating)
+	writeKeyField(&h, key.initials)
+	writeKeyField(&h, key.name)
+	writeKeyField(&h, key.format)
 
 	return &c.shards[h.Sum64()&shardMask]
 }
@@ -217,10 +252,7 @@ func (s *cacheShard) set(key cacheKey, item cacheItem) {
 		s.unlink(existing)
 		s.pushFront(existing)
 	} else {
-		storedKey := cacheKey{
-			hash: strings.Clone(key.hash),
-			size: key.size,
-		}
+		storedKey := cloneCacheKey(key)
 		node := &lruNode{key: storedKey, item: item}
 		s.items[storedKey] = node
 		s.pushFront(node)
@@ -295,8 +327,35 @@ func (s *cacheShard) stats() (int, int) {
 	return len(s.items), s.curBytes
 }
 
+func writeKeyField(h *maphash.Hash, s string) {
+	_, _ = h.WriteString(s)
+	_ = h.WriteByte(0)
+}
+
+func appendLengthPrefixed(b *strings.Builder, s string) {
+	var numBuf [sfIntBufLen]byte
+	_, _ = b.Write(strconv.AppendInt(numBuf[:0], int64(len(s)), sfDecimalBase))
+	_ = b.WriteByte(':')
+	_, _ = b.WriteString(s)
+	_ = b.WriteByte('|')
+}
+
+func cloneCacheKey(key cacheKey) cacheKey {
+	return cacheKey{
+		hash:         strings.Clone(key.hash),
+		size:         key.size,
+		defaultParam: strings.Clone(key.defaultParam),
+		rating:       strings.Clone(key.rating),
+		initials:     strings.Clone(key.initials),
+		name:         strings.Clone(key.name),
+		format:       strings.Clone(key.format),
+	}
+}
+
 func entryBytes(key cacheKey, item cacheItem) int {
-	return len(key.hash) + len(item.data) + len(item.contentType) + len(item.contentLen) + len(item.etag)
+	return len(key.hash) + len(key.defaultParam) + len(key.rating) + len(key.initials) +
+		len(key.name) + len(key.format) +
+		len(item.data) + len(item.contentType) + len(item.contentLen) + len(item.etag)
 }
 
 func computeETag(data []byte) string {
