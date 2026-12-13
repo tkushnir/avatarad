@@ -16,7 +16,10 @@ Currently only OpenLDAP servers are supported, but you may try it with MS AD.
 Gravatar URL format (`/avatar/<hash>`) is compatible with the service:
 - Both **MD5** (32 lowercase hex characters) and **SHA-256** (64 lowercase hex characters) e-mail hashes are supported.
 - Optional file extensions in the URL (e.g. `/avatar/<hash>.jpg` or `/avatar/<hash>.png`) are accepted.
-- Both short and full Gravatar query parameter names (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, as well as `initials` and `name`) are parsed using last-value-wins precedence for duplicate or aliased parameters. Currently only `s` / `size` affects the response: it sets the output image width in pixels while preserving aspect ratio (default: `80`, max: `2048`; `0` keeps the original image dimensions).
+- Both short and full Gravatar query parameter names (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, as well as `initials` and `name`) are parsed using last-value-wins precedence for duplicate or aliased parameters:
+  - `s` / `size`: sets the output image width in pixels while preserving aspect ratio (default: `80`, max: `2048`; `0` keeps the original image dimensions).
+  - `d=404` / `default=404`: returns HTTP `404 Not Found` instead of the built-in default avatar when no avatar is found (or when forced via `f=y`).
+  - `f=y` / `forcedefault=y`: forces the default avatar behavior even when a user avatar exists in LDAP or Gravatar (returns `404 Not Found` when combined with `d=404`).
 
 ## usage (docker)
 
@@ -146,7 +149,7 @@ Currently the `avatarad` service is configured through environment variables. No
   1. Look up the pre-rendered `(hash, size)` response in the sharded in-memory LRU cache (bounded by `CACHE_MAX_ENTRIES` / `CACHE_MAX_BYTES`, default 4096 entries / 64 MiB).
   2. On a render-cache miss (coalesced via `singleflight`), look up the userpic in the lock-free LDAP snapshot (indexed by both MD5 and SHA-256 hashes of `LDAP_EMAIL_ATTRIBUTE`).
   3. If the userpic is not in LDAP and `GRAVATAR_ENABLED=true`, `avatarad` requests it from `GRAVATAR_URL` (coalesced via `singleflight`, using a pooled HTTP client with a 3-second timeout).
-  4. If Gravatar is disabled (`GRAVATAR_ENABLED=false`) or does not have an avatar for the hash, the built-in default avatar is used.
+  4. If Gravatar is disabled (`GRAVATAR_ENABLED=false`) or does not have an avatar for the hash (or when `f=y` / `forcedefault=y` is set), the built-in default avatar is used — or HTTP `404 Not Found` is returned when `d=404` / `default=404` is requested.
 - **In-memory cache, configurable TTL & HTTP caching:** Source avatars (from LDAP, Gravatar, and negative-cached default avatars) and rendered `(hash, size)` responses are cached **in memory only** (never written to disk) in bounded LRU structures with a configurable TTL (`CACHE_TTL`, default **30 minutes**). Responses include `ETag` and `Cache-Control: public, max-age=1800` headers and support `If-None-Match` (`304 Not Modified`) as well as `GET` and `HEAD` requests.
 - **Image formats:** Only **JPEG** and **PNG** images are supported (other formats such as GIF or WebP will fail decoding). An extension in the request URL (such as `.jpg` or `.png`) does not convert the image format — the response `Content-Type` (`image/jpeg` or `image/png`) always matches the source image format.
 

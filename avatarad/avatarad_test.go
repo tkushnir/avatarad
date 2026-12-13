@@ -3110,3 +3110,115 @@ func TestShardedCacheStatsAndReconfigure(t *testing.T) {
 		t.Errorf("Expected reconfigure with tiny byte limit to evict entries, got %d", entriesAfter)
 	}
 }
+
+func setupDefaultParamTest(t *testing.T, existingHash, corruptHash string) {
+	t.Helper()
+
+	const pngDim = 1
+
+	prevSnap := ldapCache.Load()
+	prevMaxTime := maxTime
+	prevGravatar := cfg.GravatarEnabled
+	t.Cleanup(func() {
+		resetCaches()
+		ldapCache.Store(prevSnap)
+		maxTime = prevMaxTime
+		cfg.GravatarEnabled = prevGravatar
+	})
+
+	pngAvatar, err := encodeAvatar(image.NewRGBA(image.Rect(0, 0, pngDim, pngDim)), strPng)
+	if err != nil {
+		t.Fatalf("encodeAvatar failed: %v", err)
+	}
+
+	resetCaches()
+	maxTime = defaultCacheTTL
+	cfg.GravatarEnabled = false
+	now := time.Now()
+	entries := map[string]avatar{
+		existingHash: {Image: pngAvatar, LastUpdate: now},
+	}
+	if corruptHash != "" {
+		entries[corruptHash] = avatar{Image: []byte("corrupt-image-bytes"), LastUpdate: now}
+	}
+
+	ldapCache.Store(&ldapSnapshot{entries: entries, updatedAt: now})
+}
+
+func TestAvatarHandlerDefault404(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "11111111111111111111111111111111"
+		missingHash  = "22222222222222222222222222222222"
+		corruptHash  = "33333333333333333333333333333333"
+	)
+
+	setupDefaultParamTest(t, existingHash, corruptHash)
+
+	tests := []struct {
+		method   string
+		target   string
+		wantCode int
+		wantCT   string
+	}{
+		{http.MethodGet, avatarPrefix + missingHash + "?d=404", http.StatusNotFound, ""},
+		{http.MethodGet, avatarPrefix + missingHash + "?default=404", http.StatusNotFound, ""},
+		{http.MethodHead, avatarPrefix + missingHash + "?d=404", http.StatusNotFound, ""},
+		{http.MethodGet, avatarPrefix + "invalid?d=404", http.StatusNotFound, ""},
+		{http.MethodGet, avatarPrefix + "?d=404", http.StatusNotFound, ""},
+		{http.MethodGet, avatarPrefix + existingHash + "?d=404", http.StatusOK, mimePng},
+		{http.MethodGet, avatarPrefix + corruptHash + "?d=404", http.StatusNotFound, ""},
+	}
+
+	for _, tc := range tests {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(context.Background(), tc.method, tc.target, nil)
+		avatarHandler(w, r)
+
+		if w.Code != tc.wantCode {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.target, w.Code, tc.wantCode)
+		}
+
+		gotCT := w.Header().Get(contentType)
+		if tc.wantCT != "" && gotCT != tc.wantCT {
+			t.Errorf("%s %s: Content-Type = %q, want %q", tc.method, tc.target, gotCT, tc.wantCT)
+		}
+	}
+}
+
+func TestAvatarHandlerForceDefault(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "11111111111111111111111111111111"
+	)
+
+	setupDefaultParamTest(t, existingHash, "")
+
+	tests := []struct {
+		method   string
+		target   string
+		wantCode int
+		wantCT   string
+	}{
+		{http.MethodGet, avatarPrefix + existingHash + "?f=y", http.StatusOK, mimeJpeg},
+		{http.MethodGet, avatarPrefix + existingHash + "?forcedefault=y", http.StatusOK, mimeJpeg},
+		{http.MethodGet, avatarPrefix + existingHash + "?d=404&f=y", http.StatusNotFound, ""},
+		{http.MethodHead, avatarPrefix + existingHash + "?default=404&forcedefault=Y", http.StatusNotFound, ""},
+		{http.MethodGet, avatarPrefix + existingHash + "?f=y&forcedefault=n", http.StatusOK, mimePng},
+	}
+
+	for _, tc := range tests {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(context.Background(), tc.method, tc.target, nil)
+		avatarHandler(w, r)
+
+		if w.Code != tc.wantCode {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.target, w.Code, tc.wantCode)
+		}
+
+		gotCT := w.Header().Get(contentType)
+		if tc.wantCT != "" && gotCT != tc.wantCT {
+			t.Errorf("%s %s: Content-Type = %q, want %q", tc.method, tc.target, gotCT, tc.wantCT)
+		}
+	}
+}

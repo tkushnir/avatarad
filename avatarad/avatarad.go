@@ -139,6 +139,7 @@ const (
 	defaultJpegQuality       = 90
 	defaultMaxHeaderSize     = 16 * kibibyte
 	defaultNegCacheMaxMem    = mebibyte
+	defaultParam404          = "404"
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
@@ -218,6 +219,7 @@ var (
 	maxTime          time.Duration
 	pkgVersion       string
 	epoch            = time.Unix(0, 0).Format(time.RFC1123)
+	errAvatarNotFound = errors.New("avatar not found")
 	errRenderBusy    = errors.New("avatar render queue busy")
 )
 
@@ -1523,12 +1525,20 @@ func renderAndCache(ctx context.Context, cacheHash string, av avatar, size int) 
 	}
 }
 
-func getRenderedAvatar(ctx context.Context, hash string, size int) (cacheItem, error) {
-	if hash == defaultCacheHash {
-		return renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, size)
+func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams) (cacheItem, error) {
+	if query.defaultParam == defaultParam404 {
+		return cacheItem{}, errAvatarNotFound
 	}
 
-	key := cacheKey{hash: hash, size: size}
+	return renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, query.size)
+}
+
+func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, error) {
+	if query.forceDefault || hash == defaultCacheHash {
+		return renderDefaultOrNotFound(ctx, query)
+	}
+
+	key := cacheKey{hash: hash, size: query.size}
 	if cached, ok := renderCache.get(key, time.Now()); ok {
 		metrics.renderCacheHits.Add(1)
 
@@ -1539,10 +1549,10 @@ func getRenderedAvatar(ctx context.Context, hash string, size int) (cacheItem, e
 
 	av, isDefault := getAvatar(ctx, hash)
 	if isDefault {
-		return renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, size)
+		return renderDefaultOrNotFound(ctx, query)
 	}
 
-	item, err := renderAndCache(ctx, hash, av, size)
+	item, err := renderAndCache(ctx, hash, av, query.size)
 	if err != nil && !errors.Is(err, errRenderBusy) {
 		extCache.delete(cacheKey{hash: hash, size: rawAvatarKeySize})
 	}
@@ -1550,10 +1560,14 @@ func getRenderedAvatar(ctx context.Context, hash string, size int) (cacheItem, e
 	return item, err
 }
 
-func resolveAvatarItem(ctx context.Context, hash string, size int) (cacheItem, int) {
-	item, err := getRenderedAvatar(ctx, hash, size)
+func resolveAvatarItem(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, int) {
+	item, err := getRenderedAvatar(ctx, hash, query)
 	if err == nil {
 		return item, http.StatusOK
+	}
+
+	if errors.Is(err, errAvatarNotFound) {
+		return cacheItem{}, http.StatusNotFound
 	}
 
 	if errors.Is(err, errRenderBusy) {
@@ -1561,8 +1575,12 @@ func resolveAvatarItem(ctx context.Context, hash string, size int) (cacheItem, i
 	}
 
 	currentLogger().Error("failed to render avatar", logKeyError, err)
-	fallback, fbErr := renderAndCache(ctx, defaultCacheHash, avatar{Image: defaultAvatar}, size)
+	fallback, fbErr := renderDefaultOrNotFound(ctx, query)
 	if fbErr != nil {
+		if errors.Is(fbErr, errAvatarNotFound) {
+			return cacheItem{}, http.StatusNotFound
+		}
+
 		currentLogger().Error("failed to render fallback avatar", logKeyError, fbErr)
 
 		return cacheItem{}, http.StatusInternalServerError
@@ -1583,7 +1601,7 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	query := parseAvatarQuery(r.URL.RawQuery)
 	hash := normalizeRequestHash(r.URL.Path)
 
-	item, status := resolveAvatarItem(r.Context(), hash, query.size)
+	item, status := resolveAvatarItem(r.Context(), hash, query)
 	if status != http.StatusOK {
 		writeSecurityHeaders(w)
 		w.WriteHeader(status)
