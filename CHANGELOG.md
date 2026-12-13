@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Support for Gravatar query parameters `d=404`/`default=404` (returns `404 Not Found` when no avatar is found) and `f=y`/`forcedefault=y` (forces default behavior without LDAP or Gravatar lookup).
+
+### Changed
+- Unified zero-allocation avatar query parameter parsing (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, `initials`, `name`) with last-value precedence.
+- Extended render cache keys, `singleflight` keys, and per-hash cache invalidation to support additional Gravatar parameters (`default`, `rating`, `initials`, `name`) and output formats.
+
+### Security
+- Upgraded Go toolchain to `1.27.5` to address Go standard library vulnerabilities.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added
