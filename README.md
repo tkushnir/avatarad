@@ -16,7 +16,7 @@ Currently only OpenLDAP servers are supported, but you may try it with MS AD.
 Gravatar URL format (`/avatar/<hash>`) is compatible with the service:
 - Both **MD5** (32 lowercase hex characters) and **SHA-256** (64 lowercase hex characters) e-mail hashes are supported.
 - Optional file extensions in the URL (e.g. `/avatar/<hash>.jpg` or `/avatar/<hash>.png`) are accepted.
-- Only the `s` / `size` query parameter is taken into account (`s` takes precedence over `size`): it sets the output image width in pixels while preserving aspect ratio (default: `80`, max: `2048`; `0` keeps the original image dimensions). All other Gravatar query parameters are ignored.
+- Both short and full Gravatar query parameter names (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, as well as `initials` and `name`) are parsed using last-value-wins precedence for duplicate or aliased parameters. Currently only `s` / `size` affects the response: it sets the output image width in pixels while preserving aspect ratio (default: `80`, max: `2048`; `0` keeps the original image dimensions).
 
 ## usage (docker)
 

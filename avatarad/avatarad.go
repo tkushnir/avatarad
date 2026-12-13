@@ -95,10 +95,31 @@ type versionResponse struct {
 
 type gravatarStatus uint8
 
+type avatarQueryParamKind uint8
+
+type avatarQueryParams struct {
+	size         int
+	defaultParam string
+	forceDefault bool
+	rating       string
+	initials     string
+	name         string
+}
+
 const (
 	gravatarTransientErr gravatarStatus = iota
 	gravatarNotFound
 	gravatarFound
+)
+
+const (
+	queryParamUnknown avatarQueryParamKind = iota
+	queryParamSize
+	queryParamDefault
+	queryParamForceDefault
+	queryParamRating
+	queryParamInitials
+	queryParamName
 )
 
 const (
@@ -122,6 +143,7 @@ const (
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
 	exitCodeError            = 1
+	forceDefaultYes          = "y"
 	frameOptionsHeader       = "X-Frame-Options"
 	frameOptionsValue        = "DENY"
 	healthzBody              = "OK"
@@ -1260,17 +1282,6 @@ func parseSizeValue(qSize string) int {
 	return val
 }
 
-func parseAvatarSize(q url.Values) int {
-	qSize := ""
-	if s, ok := q["s"]; ok {
-		qSize = s[0]
-	} else if s, ok := q["size"]; ok {
-		qSize = s[0]
-	}
-
-	return parseSizeValue(qSize)
-}
-
 func unescapeQueryToken(tok string) (string, bool) {
 	if strings.IndexByte(tok, '%') < 0 && strings.IndexByte(tok, '+') < 0 {
 		return tok, true
@@ -1284,54 +1295,83 @@ func unescapeQueryToken(tok string) (string, bool) {
 	return unescaped, true
 }
 
-func parseSizeQueryPair(part string) (string, string, bool) {
+func classifyAvatarQueryKey(key string) avatarQueryParamKind {
+	switch key {
+	case "s", "size":
+		return queryParamSize
+	case "d", "default":
+		return queryParamDefault
+	case "f", "forcedefault":
+		return queryParamForceDefault
+	case "r", "rating":
+		return queryParamRating
+	case "initials":
+		return queryParamInitials
+	case "name":
+		return queryParamName
+	default:
+		return queryParamUnknown
+	}
+}
+
+func parseAvatarQueryPair(part string) (avatarQueryParamKind, string, bool) {
 	if part == "" {
-		return "", "", false
+		return queryParamUnknown, "", false
 	}
 
 	rawKey, rawVal, _ := strings.Cut(part, "=")
 	key, okKey := unescapeQueryToken(rawKey)
-	if !okKey || (key != "s" && key != "size") {
-		return "", "", false
+	if !okKey {
+		return queryParamUnknown, "", false
+	}
+
+	kind := classifyAvatarQueryKey(key)
+	if kind == queryParamUnknown {
+		return queryParamUnknown, "", false
 	}
 
 	val, okVal := unescapeQueryToken(rawVal)
 	if !okVal {
-		return "", "", false
+		return queryParamUnknown, "", false
 	}
 
-	return key, val, true
+	return kind, val, true
 }
 
-func parseAvatarSizeRawQuery(rawQuery string) int {
+func applyAvatarQueryParam(params *avatarQueryParams, kind avatarQueryParamKind, val string) {
+	switch kind {
+	case queryParamSize:
+		params.size = parseSizeValue(val)
+	case queryParamDefault:
+		params.defaultParam = val
+	case queryParamForceDefault:
+		params.forceDefault = strings.EqualFold(val, forceDefaultYes)
+	case queryParamRating:
+		params.rating = val
+	case queryParamInitials:
+		params.initials = val
+	case queryParamName:
+		params.name = val
+	case queryParamUnknown:
+	}
+}
+
+func parseAvatarQuery(rawQuery string) avatarQueryParams {
+	params := avatarQueryParams{size: defaultAvatarSize}
 	if rawQuery == "" {
-		return defaultAvatarSize
+		return params
 	}
 
-	foundSize := false
-	sizeVal := ""
-
 	for part := range strings.SplitSeq(rawQuery, "&") {
-		key, val, ok := parseSizeQueryPair(part)
+		kind, val, ok := parseAvatarQueryPair(part)
 		if !ok {
 			continue
 		}
 
-		if key == "s" {
-			return parseSizeValue(val)
-		}
-
-		if !foundSize {
-			foundSize = true
-			sizeVal = val
-		}
+		applyAvatarQueryParam(&params, kind, val)
 	}
 
-	if foundSize {
-		return parseSizeValue(sizeVal)
-	}
-
-	return defaultAvatarSize
+	return params
 }
 
 func resizeAvatar(img image.Image, targetWidth int) image.Image {
@@ -1540,10 +1580,10 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	size := parseAvatarSizeRawQuery(r.URL.RawQuery)
+	query := parseAvatarQuery(r.URL.RawQuery)
 	hash := normalizeRequestHash(r.URL.Path)
 
-	item, status := resolveAvatarItem(r.Context(), hash, size)
+	item, status := resolveAvatarItem(r.Context(), hash, query.size)
 	if status != http.StatusOK {
 		writeSecurityHeaders(w)
 		w.WriteHeader(status)

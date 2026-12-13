@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -466,6 +465,37 @@ func TestHandleAvatarSize(t *testing.T) {
 	}
 }
 
+func TestHandleAvatarSizePriorityAndDuplicates(t *testing.T) {
+	tests := []struct {
+		target string
+		wantW  int
+	}{
+		{"/avatar/00000000000000000000000000000000?s=64&size=128", 128},
+		{"/avatar/00000000000000000000000000000000?size=128&s=64", 64},
+		{"/avatar/00000000000000000000000000000000?s=64&s=96", 96},
+	}
+
+	for _, tc := range tests {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, tc.target, nil)
+
+		avatarHandler(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: want status %d, got %d", tc.target, http.StatusOK, w.Code)
+		}
+
+		img, _, err := image.Decode(w.Body)
+		if err != nil {
+			t.Fatalf("%s: decode failed: %v", tc.target, err)
+		}
+
+		if got := img.Bounds().Dx(); got != tc.wantW {
+			t.Errorf("%s: width = %d, want %d", tc.target, got, tc.wantW)
+		}
+	}
+}
+
 func TestHandleAvatarError(_ *testing.T) {
 	avatarHandler(nil, nil)
 }
@@ -501,16 +531,26 @@ func TestFetchGravatarInvalidURL(t *testing.T) {
 	}
 }
 
-func TestParseAvatarSize(t *testing.T) {
+func TestParseAvatarQuerySize(t *testing.T) {
 	tests := []struct {
 		query string
 		want  int
 	}{
 		{"", defaultAvatarSize},
 		{"s=", defaultAvatarSize},
+		{"s", defaultAvatarSize},
+		{"&s=120", 120},
 		{"s=120", 120},
 		{"size=150", 150},
-		{"s=120&size=150", 120},
+		{"s=120&size=150", 150},
+		{"size=150&s=120", 120},
+		{"s=120&s=200", 200},
+		{"size=150&size=200", 200},
+		{"s=&size=150", 150},
+		{"size=150&s=", defaultAvatarSize},
+		{"s=120&s=invalid", defaultAvatarSize},
+		{"%73=%31%32%30", 120},
+		{"a+b=1&size=96", 96},
 		{"s=0", 0},
 		{"s=2048", maxAvatarSize},
 		{"s=5000", maxAvatarSize},
@@ -522,13 +562,58 @@ func TestParseAvatarSize(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		vals, err := url.ParseQuery(tc.query)
-		if err != nil {
-			t.Fatalf("unexpected ParseQuery error for %q: %v", tc.query, err)
+		if got := parseAvatarQuery(tc.query).size; got != tc.want {
+			t.Errorf("parseAvatarQuery(%q).size = %d, want %d", tc.query, got, tc.want)
 		}
+	}
+}
 
-		if got := parseAvatarSize(vals); got != tc.want {
-			t.Errorf("parseAvatarSize(%q) = %d, want %d", tc.query, got, tc.want)
+func TestParseAvatarQueryAliasesAndDuplicates(t *testing.T) {
+	tests := []struct {
+		query string
+		want  avatarQueryParams
+	}{
+		{
+			query: "d=404&f=y&r=pg&initials=AB&name=Alice+Smith",
+			want: avatarQueryParams{
+				size: defaultAvatarSize, defaultParam: "404", forceDefault: true,
+				rating: "pg", initials: "AB", name: "Alice Smith",
+			},
+		},
+		{
+			query: "default=identicon&forcedefault=Y&rating=x&s=64",
+			want: avatarQueryParams{
+				size: 64, defaultParam: "identicon", forceDefault: true, rating: "x",
+			},
+		},
+		{
+			query: "d=404&default=blank&f=y&forcedefault=n&r=g&rating=r",
+			want: avatarQueryParams{
+				size: defaultAvatarSize, defaultParam: "blank", forceDefault: false, rating: "r",
+			},
+		},
+		{
+			query: "default=mp&d=retro&forcedefault=n&f=y&rating=x&r=pg&initials=AA&initials=ZZ&name=A&name=B",
+			want: avatarQueryParams{
+				size: defaultAvatarSize, defaultParam: "retro", forceDefault: true,
+				rating: "pg", initials: "ZZ", name: "B",
+			},
+		},
+		{
+			query: "d=https%3A%2F%2Fexample.com%2Fa.png&unknown=1",
+			want: avatarQueryParams{
+				size: defaultAvatarSize, defaultParam: "https://example.com/a.png",
+			},
+		},
+		{
+			query: "d=404&d=&f=y&f=",
+			want:  avatarQueryParams{size: defaultAvatarSize},
+		},
+	}
+
+	for _, tc := range tests {
+		if got := parseAvatarQuery(tc.query); got != tc.want {
+			t.Errorf("parseAvatarQuery(%q) = %+v, want %+v", tc.query, got, tc.want)
 		}
 	}
 }
@@ -2476,56 +2561,30 @@ func TestGravatarTransportAndEarlyHeaderAbort(t *testing.T) {
 	}
 }
 
-func TestParseAvatarSizeRawQueryAndZeroAllocs(t *testing.T) {
+func TestParseAvatarQueryErrorsAndZeroAllocs(t *testing.T) {
 	const (
-		allocRuns = 100
-		lowerMD5  = "38ff3520bdcc16a3bbe247f78a8e1610"
+		allocRuns    = 100
+		expectedSize = 140
+		lowerMD5     = "38ff3520bdcc16a3bbe247f78a8e1610"
 	)
 
-	queries := []string{
-		"",
-		"s=",
-		"s",
-		"&s=120",
-		"size=150",
-		"s=120&size=150",
-		"size=150&s=120",
-		"s=120&s=200",
-		"size=150&size=200",
-		"s=&size=150",
-		"%73=%31%32%30",
-		"a+b=1&size=96",
-		"s=0",
-		"s=5000",
-		"s=-10",
-		"s=abc",
-	}
-
-	for _, q := range queries {
-		vals, err := url.ParseQuery(q)
-		if err != nil {
-			t.Fatalf("ParseQuery(%q) failed: %v", q, err)
-		}
-
-		want := parseAvatarSize(vals)
-		if got := parseAvatarSizeRawQuery(q); got != want {
-			t.Errorf("parseAvatarSizeRawQuery(%q) = %d, want %d", q, got, want)
-		}
-	}
-
-	if got := parseAvatarSizeRawQuery("bad%zz=1&s=140"); got != 140 {
+	if got := parseAvatarQuery("bad%zz=1&s=140").size; got != expectedSize {
 		t.Errorf("Expected valid s after bad escape token, got %d", got)
 	}
 
-	if got := parseAvatarSizeRawQuery("s=%zz"); got != defaultAvatarSize {
+	if got := parseAvatarQuery("s=%zz").size; got != defaultAvatarSize {
 		t.Errorf("Expected default size on bad value escape, got %d", got)
 	}
 
+	if got := parseAvatarQuery("s=140&s=%zz").size; got != expectedSize {
+		t.Errorf("Expected previous valid s to remain on bad value escape, got %d", got)
+	}
+
 	rawAllocs := testing.AllocsPerRun(allocRuns, func() {
-		_ = parseAvatarSizeRawQuery("d=identicon&r=g&s=128")
+		_ = parseAvatarQuery("d=identicon&r=g&s=128&f=y&initials=AB&name=Alice")
 	})
 	if rawAllocs != 0 {
-		t.Errorf("Expected 0 allocs in parseAvatarSizeRawQuery, got %v", rawAllocs)
+		t.Errorf("Expected 0 allocs in parseAvatarQuery, got %v", rawAllocs)
 	}
 
 	hashAllocs := testing.AllocsPerRun(allocRuns, func() {
