@@ -28,9 +28,10 @@ ARG PRG_VERSION="1.0.0"
 
 LABEL org.opencontainers.image.title="avatarad" \
 	org.opencontainers.image.description="Gravatar-like LDAP avatar proxy service" \
-	org.opencontainers.image.source="https://gitea.timophey73.info/common/avatarad" \
+	org.opencontainers.image.source="https://github.com/tkushnir/avatarad" \
 	org.opencontainers.image.licenses="MIT" \
-	org.opencontainers.image.version="${PRG_VERSION}"
+	org.opencontainers.image.version="${PRG_VERSION}" \
+	org.opencontainers.image.authors="Timofei Kushnir <timophey@kushnir.msk.ru>, Gemini <gemini@timophey73.info>"
 
 RUN apk add --no-cache ca-certificates \
 	&& addgroup -S -g 10001 avatarad \
