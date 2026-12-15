@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -155,11 +156,14 @@ const (
 	defaultMaxHeaderSize     = 16 * kibibyte
 	defaultNegCacheMaxMem    = mebibyte
 	defaultParam404          = "404"
+	defaultParamBlank        = "blank"
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
 	exitCodeError            = 1
 	forceDefaultYes          = "y"
+	formatJPEG               = "jpeg"
+	formatPNG                = "png"
 	frameOptionsHeader       = "X-Frame-Options"
 	frameOptionsValue        = "DENY"
 	healthzBody              = "OK"
@@ -887,7 +891,7 @@ func isDecodableAvatar(data []byte) bool {
 	}
 
 	imgCfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || (format != "jpeg" && format != "png") {
+	if err != nil || (format != formatJPEG && format != formatPNG) {
 		return false
 	}
 
@@ -1258,9 +1262,9 @@ func encodeAvatar(img image.Image, format string) ([]byte, error) {
 	defer releaseBuffer(buf)
 
 	switch format {
-	case "jpeg":
+	case formatJPEG:
 		err = jpeg.Encode(buf, img, &jpeg.Options{Quality: defaultJpegQuality})
-	case "png":
+	case formatPNG:
 		err = pngEnc.Encode(buf, img)
 	default:
 		return nil, fmt.Errorf("unsupported avatar format %q", format)
@@ -1457,6 +1461,25 @@ func decodeAndResizeAvatar(data []byte, size int) (image.Image, string, error) {
 	return resizeAvatar(img, size), imgFormat, nil
 }
 
+func newRenderedCacheItem(data []byte, imgFormat string, lastUpdate, now time.Time) cacheItem {
+	expiresAt := now.Add(maxTime)
+	if !lastUpdate.IsZero() {
+		srcExp := lastUpdate.Add(maxTime)
+		if srcExp.Before(expiresAt) {
+			expiresAt = srcExp
+		}
+	}
+
+	return cacheItem{
+		data:        data,
+		contentType: "image/" + imgFormat,
+		contentLen:  strconv.Itoa(len(data)),
+		etag:        computeETag(data),
+		updatedAt:   now,
+		expiresAt:   expiresAt,
+	}
+}
+
 func renderAvatarBytes(ctx context.Context, av avatar, size int, now time.Time) (cacheItem, error) {
 	select {
 	case renderSem <- struct{}{}:
@@ -1475,25 +1498,45 @@ func renderAvatarBytes(ctx context.Context, av avatar, size int, now time.Time) 
 		return cacheItem{}, errors.New(encErr.Error() + " while encoding image")
 	}
 
-	expiresAt := now.Add(maxTime)
-	if !av.LastUpdate.IsZero() {
-		srcExp := av.LastUpdate.Add(maxTime)
-		if srcExp.Before(expiresAt) {
-			expiresAt = srcExp
-		}
-	}
-
-	return cacheItem{
-		data:        resizedAvatar,
-		contentType: "image/" + imgFormat,
-		contentLen:  strconv.Itoa(len(resizedAvatar)),
-		etag:        computeETag(resizedAvatar),
-		updatedAt:   now,
-		expiresAt:   expiresAt,
-	}, nil
+	return newRenderedCacheItem(resizedAvatar, imgFormat, av.LastUpdate, now), nil
 }
 
-func doRenderAvatar(ctx context.Context, key cacheKey, av avatar) (any, error) {
+func normalizeBlankSize(size int) int {
+	if size <= 0 {
+		return defaultAvatarSize
+	}
+
+	return min(size, maxAvatarSize)
+}
+
+func generateBlankPNG(size int) ([]byte, error) {
+	dim := normalizeBlankSize(size)
+	img := image.NewPaletted(image.Rect(0, 0, dim, dim), color.Palette{color.Transparent})
+
+	return encodeAvatar(img, formatPNG)
+}
+
+func renderBlankBytes(ctx context.Context, size int, now time.Time) (cacheItem, error) {
+	select {
+	case renderSem <- struct{}{}:
+		defer func() { <-renderSem }()
+	case <-ctx.Done():
+		return cacheItem{}, errRenderBusy
+	}
+
+	encoded, err := generateBlankPNG(size)
+	if err != nil {
+		return cacheItem{}, errors.New(err.Error() + " while encoding blank avatar")
+	}
+
+	return newRenderedCacheItem(encoded, formatPNG, time.Time{}, now), nil
+}
+
+func doRenderWith(
+	ctx context.Context,
+	key cacheKey,
+	renderFn func(context.Context, time.Time) (cacheItem, error),
+) (any, error) {
 	sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultWriteTimeout*time.Second)
 	defer cancel()
 
@@ -1502,7 +1545,7 @@ func doRenderAvatar(ctx context.Context, key cacheKey, av avatar) (any, error) {
 		return cached, nil
 	}
 
-	item, renderErr := renderAvatarBytes(sharedCtx, av, key.size, now)
+	item, renderErr := renderFn(sharedCtx, now)
 	if renderErr != nil {
 		metrics.renderErrors.Add(1)
 
@@ -1515,7 +1558,17 @@ func doRenderAvatar(ctx context.Context, key cacheKey, av avatar) (any, error) {
 	return item, nil
 }
 
-func renderAndCache(ctx context.Context, key cacheKey, av avatar) (cacheItem, error) {
+func doRenderAvatar(ctx context.Context, key cacheKey, av avatar) (any, error) {
+	return doRenderWith(ctx, key, func(renderCtx context.Context, now time.Time) (cacheItem, error) {
+		return renderAvatarBytes(renderCtx, av, key.size, now)
+	})
+}
+
+func renderAndCacheWith(
+	ctx context.Context,
+	key cacheKey,
+	renderFn func(context.Context, time.Time) (cacheItem, error),
+) (cacheItem, error) {
 	if cached, ok := renderCache.get(key, time.Now()); ok {
 		return cached, nil
 	}
@@ -1525,7 +1578,7 @@ func renderAndCache(ctx context.Context, key cacheKey, av avatar) (cacheItem, er
 	}
 
 	ch := sfRender.DoChan(key.singleflightKey(), func() (any, error) {
-		return doRenderAvatar(ctx, key, av)
+		return doRenderWith(ctx, key, renderFn)
 	})
 
 	select {
@@ -1542,18 +1595,36 @@ func renderAndCache(ctx context.Context, key cacheKey, av avatar) (cacheItem, er
 	}
 }
 
+func renderAndCache(ctx context.Context, key cacheKey, av avatar) (cacheItem, error) {
+	return renderAndCacheWith(ctx, key, func(renderCtx context.Context, now time.Time) (cacheItem, error) {
+		return renderAvatarBytes(renderCtx, av, key.size, now)
+	})
+}
+
+func renderBlankAvatar(ctx context.Context, size int) (cacheItem, error) {
+	dim := normalizeBlankSize(size)
+	key := cacheKey{hash: defaultCacheHash, size: dim, defaultParam: defaultParamBlank}
+
+	return renderAndCacheWith(ctx, key, func(renderCtx context.Context, now time.Time) (cacheItem, error) {
+		return renderBlankBytes(renderCtx, dim, now)
+	})
+}
+
 func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams, transient bool) (cacheItem, error) {
-	if query.defaultParam == defaultParam404 {
+	switch {
+	case query.defaultParam == defaultParam404:
 		if transient {
 			return cacheItem{}, errTempNotFound
 		}
 
 		return cacheItem{}, errNotFound
+	case strings.EqualFold(query.defaultParam, defaultParamBlank):
+		return renderBlankAvatar(ctx, query.size)
+	default:
+		key := cacheKey{hash: defaultCacheHash, size: query.size}
+
+		return renderAndCache(ctx, key, avatar{Image: defaultAvatar})
 	}
-
-	key := cacheKey{hash: defaultCacheHash, size: query.size}
-
-	return renderAndCache(ctx, key, avatar{Image: defaultAvatar})
 }
 
 func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, error) {

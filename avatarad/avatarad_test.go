@@ -3588,3 +3588,255 @@ func TestAvatarHandlerDefault404GravatarRateLimited(t *testing.T) {
 		t.Errorf("Expected rate-limited hash not to be stored in extNegCache")
 	}
 }
+
+func assertTransparentPNG(t *testing.T, body []byte, wantDim int) {
+	t.Helper()
+
+	img, format, err := image.Decode(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("image.Decode failed: %v", err)
+	}
+
+	bounds := img.Bounds()
+	if format != strPng || bounds.Dx() != wantDim || bounds.Dy() != wantDim {
+		t.Fatalf("got %q %dx%d, want %q %dx%d", format, bounds.Dx(), bounds.Dy(), strPng, wantDim, wantDim)
+	}
+
+	for y := range wantDim {
+		for x := range wantDim {
+			r, g, b, a := img.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+			if r|g|b|a != 0 {
+				t.Fatalf("pixel (%d,%d) = (%d,%d,%d,%d), want fully transparent", x, y, r, g, b, a)
+			}
+		}
+	}
+}
+
+func TestAvatarHandlerDefaultBlank(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "11111111111111111111111111111111"
+		missingHash  = "22222222222222222222222222222222"
+		corruptHash  = "33333333333333333333333333333333"
+		qBlank48     = "?d=blank&s=48"
+		size32       = 32
+		size48       = 48
+		size64       = 64
+	)
+
+	setupDefaultParamTest(t, existingHash, corruptHash)
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries: map[string]avatar{
+			existingHash: {Image: makeSmallTestPNG(t), LastUpdate: now},
+			corruptHash:  {Image: []byte("corrupt-image-bytes"), LastUpdate: now},
+		},
+		updatedAt: now,
+	})
+
+	tests := []struct {
+		target  string
+		wantDim int
+	}{
+		{avatarPrefix + missingHash + "?d=blank", defaultAvatarSize},
+		{avatarPrefix + missingHash + "?default=blank&s=64", size64},
+		{avatarPrefix + missingHash + "?d=BLANK&size=32", size32},
+		{avatarPrefix + missingHash + "?d=blank&s=0", defaultAvatarSize},
+		{avatarPrefix + "invalid" + qBlank48, size48},
+		{avatarPrefix + qBlank48, size48},
+		{avatarPrefix + corruptHash + qBlank48, size48},
+		{avatarPrefix + existingHash + "?d=blank&f=y&s=64", size64},
+		{avatarPrefix + existingHash + "?default=blank&forcedefault=Y&s=64", size64},
+		{avatarPrefix + missingHash + "?d=404&default=blank&s=32", size32},
+	}
+
+	for _, tc := range tests {
+		w := doAvatarRequest(http.MethodGet, tc.target)
+		if w.Code != http.StatusOK || w.Header().Get(contentType) != mimePng {
+			t.Fatalf("GET %s: got code=%d ct=%q, want 200 %q",
+				tc.target, w.Code, w.Header().Get(contentType), mimePng)
+		}
+
+		if cc := w.Header().Get(cacheControlHeader); cc != avatarCacheControl {
+			t.Errorf("GET %s: Cache-Control = %q, want %q", tc.target, cc, avatarCacheControl)
+		}
+
+		assertTransparentPNG(t, w.Body.Bytes(), tc.wantDim)
+	}
+}
+
+func TestAvatarHandlerDefaultBlankPrecedenceAndHTTP(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "11111111111111111111111111111111"
+		missingHash  = "22222222222222222222222222222222"
+		qBlank64     = "?d=blank&s=64"
+	)
+
+	setupDefaultParamTest(t, existingHash, "")
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries:   map[string]avatar{existingHash: {Image: makeSmallTestPNG(t), LastUpdate: now}},
+		updatedAt: now,
+	})
+
+	wBlank := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+qBlank64)
+	wUser := doAvatarRequest(http.MethodGet, avatarPrefix+existingHash+qBlank64)
+	if wUser.Code != http.StatusOK || bytes.Equal(wUser.Body.Bytes(), wBlank.Body.Bytes()) {
+		t.Errorf("Expected existing user to keep real avatar with d=blank, got code=%d ct=%q",
+			wUser.Code, wUser.Header().Get(contentType))
+	}
+
+	assertAvatarStatusAndCC(t, http.MethodGet, avatarPrefix+missingHash+"?d=blank&default=404", http.StatusNotFound, "")
+
+	wHead := doAvatarRequest(http.MethodHead, avatarPrefix+missingHash+qBlank64)
+	etag := wBlank.Header().Get("ETag")
+	if wHead.Code != http.StatusOK || wHead.Header().Get(contentType) != mimePng ||
+		wHead.Body.Len() != 0 || wHead.Header().Get("ETag") != etag {
+		t.Errorf("HEAD blank: code=%d ct=%q bodyLen=%d etag=%q, want 200 %q 0 %q",
+			wHead.Code, wHead.Header().Get(contentType), wHead.Body.Len(), wHead.Header().Get("ETag"), mimePng, etag)
+	}
+
+	w304 := httptest.NewRecorder()
+	r304 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, avatarPrefix+missingHash+qBlank64, nil)
+	r304.Header.Set("If-None-Match", etag)
+	avatarHandler(w304, r304)
+	if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 {
+		t.Errorf("If-None-Match blank: code=%d bodyLen=%d, want 304 0", w304.Code, w304.Body.Len())
+	}
+}
+
+func TestAvatarHandlerDefaultBlankCaching(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "11111111111111111111111111111111"
+		missingA     = "44444444444444444444444444444444"
+		missingB     = "55555555555555555555555555555555"
+		qBlank64     = "?d=blank&s=64"
+		size64       = 64
+	)
+
+	setupDefaultParamTest(t, existingHash, "")
+
+	beforeRenders := metrics.rendersTotal.Load()
+	w1 := doAvatarRequest(http.MethodGet, avatarPrefix+missingA+qBlank64)
+	afterFirst := metrics.rendersTotal.Load()
+	if w1.Code != http.StatusOK || afterFirst != beforeRenders+1 {
+		t.Fatalf("first blank render: code=%d renders=%d, want 200 and %d",
+			w1.Code, afterFirst, beforeRenders+1)
+	}
+
+	blankKey := cacheKey{hash: defaultCacheHash, size: size64, defaultParam: defaultParamBlank}
+	if _, ok := renderCache.get(blankKey, time.Now()); !ok {
+		t.Errorf("Expected blank avatar to be stored in renderCache under %+v", blankKey)
+	}
+
+	w2 := doAvatarRequest(http.MethodGet, avatarPrefix+missingB+qBlank64)
+	if w2.Code != http.StatusOK || metrics.rendersTotal.Load() != afterFirst ||
+		!bytes.Equal(w1.Body.Bytes(), w2.Body.Bytes()) {
+		t.Errorf("Expected second blank request to reuse cached entry without re-rendering")
+	}
+
+	wDef := doAvatarRequest(http.MethodGet, avatarPrefix+missingA+"?s=64")
+	if wDef.Code != http.StatusOK || wDef.Header().Get(contentType) != mimeJpeg {
+		t.Errorf("Expected default.jpg to stay isolated from blank cache, got code=%d ct=%q",
+			wDef.Code, wDef.Header().Get(contentType))
+	}
+}
+
+func TestAvatarHandlerDefaultBlankGravatar(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		foundHash    = "e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8"
+		missingHash  = "e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9"
+		qBlank64     = "?d=blank&s=64"
+		size64       = 64
+		wantTwoHits  = 2
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/"+foundHash {
+			w.Header().Set(contentType, mimePng)
+			_, _ = w.Write(pngBytes)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	wForced := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=blank&f=y&s=64")
+	if wForced.Code != http.StatusOK || hits.Load() != 0 {
+		t.Fatalf("forced blank: code=%d hits=%d, want 200 and 0 hits", wForced.Code, hits.Load())
+	}
+
+	assertTransparentPNG(t, wForced.Body.Bytes(), size64)
+
+	for range wantTwoHits {
+		wMiss := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+qBlank64)
+		if wMiss.Code != http.StatusOK {
+			t.Fatalf("gravatar miss blank: code=%d, want 200", wMiss.Code)
+		}
+
+		assertTransparentPNG(t, wMiss.Body.Bytes(), size64)
+	}
+
+	if got := hits.Load(); got != 1 {
+		t.Errorf("Expected 1 Gravatar hit for missing hash, got %d", got)
+	}
+
+	wFound := doAvatarRequest(http.MethodGet, avatarPrefix+foundHash+qBlank64)
+	if wFound.Code != http.StatusOK || hits.Load() != wantTwoHits {
+		t.Fatalf("found gravatar with d=blank: code=%d hits=%d, want 200 and %d",
+			wFound.Code, hits.Load(), wantTwoHits)
+	}
+
+	if bytes.Equal(wFound.Body.Bytes(), wForced.Body.Bytes()) {
+		t.Errorf("Expected real Gravatar avatar for found hash, got blank PNG")
+	}
+}
+
+func TestRenderBlankBytesBusyAndSizeBounds(t *testing.T) {
+	const (
+		negativeSize = -5
+		size64       = 64
+		oversize     = maxAvatarSize + size64
+	)
+
+	if got := normalizeBlankSize(0); got != defaultAvatarSize {
+		t.Errorf("normalizeBlankSize(0) = %d, want %d", got, defaultAvatarSize)
+	}
+
+	if got := normalizeBlankSize(negativeSize); got != defaultAvatarSize {
+		t.Errorf("normalizeBlankSize(%d) = %d, want %d", negativeSize, got, defaultAvatarSize)
+	}
+
+	if got := normalizeBlankSize(size64); got != size64 {
+		t.Errorf("normalizeBlankSize(%d) = %d, want %d", size64, got, size64)
+	}
+
+	if got := normalizeBlankSize(oversize); got != maxAvatarSize {
+		t.Errorf("normalizeBlankSize(%d) = %d, want %d", oversize, got, maxAvatarSize)
+	}
+
+	for range maxConcurrentRenders {
+		renderSem <- struct{}{}
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, busyErr := renderBlankBytes(canceledCtx, defaultAvatarSize, time.Now())
+	for range maxConcurrentRenders {
+		<-renderSem
+	}
+
+	if !errors.Is(busyErr, errRenderBusy) {
+		t.Errorf("Expected errRenderBusy from renderBlankBytes, got %v", busyErr)
+	}
+}
