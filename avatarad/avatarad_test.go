@@ -3615,9 +3615,9 @@ func assertTransparentPNG(t *testing.T, body []byte, wantDim int) {
 func TestAvatarHandlerDefaultBlank(t *testing.T) {
 	const (
 		avatarPrefix = "/avatar/"
-		existingHash = "11111111111111111111111111111111"
-		missingHash  = "22222222222222222222222222222222"
-		corruptHash  = "33333333333333333333333333333333"
+		existingHash = "61616161616161616161616161616161"
+		missingHash  = "62626262626262626262626262626262"
+		corruptHash  = "63636363636363636363636363636363"
 		qBlank48     = "?d=blank&s=48"
 		size32       = 32
 		size48       = 48
@@ -3668,8 +3668,8 @@ func TestAvatarHandlerDefaultBlank(t *testing.T) {
 func TestAvatarHandlerDefaultBlankPrecedenceAndHTTP(t *testing.T) {
 	const (
 		avatarPrefix = "/avatar/"
-		existingHash = "11111111111111111111111111111111"
-		missingHash  = "22222222222222222222222222222222"
+		existingHash = "71717171717171717171717171717171"
+		missingHash  = "72727272727272727272727272727272"
 		qBlank64     = "?d=blank&s=64"
 	)
 
@@ -3709,9 +3709,9 @@ func TestAvatarHandlerDefaultBlankPrecedenceAndHTTP(t *testing.T) {
 func TestAvatarHandlerDefaultBlankCaching(t *testing.T) {
 	const (
 		avatarPrefix = "/avatar/"
-		existingHash = "11111111111111111111111111111111"
-		missingA     = "44444444444444444444444444444444"
-		missingB     = "55555555555555555555555555555555"
+		existingHash = "81818181818181818181818181818181"
+		missingA     = "84848484848484848484848484848484"
+		missingB     = "85858585858585858585858585858585"
 		qBlank64     = "?d=blank&s=64"
 		size64       = 64
 	)
