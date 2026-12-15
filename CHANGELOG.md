@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified zero-allocation avatar query parameter parsing (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, `initials`, `name`) with last-value precedence.
 - Extended render cache keys, `singleflight` keys, and per-hash cache invalidation to support additional Gravatar parameters (`default`, `rating`, `initials`, `name`) and output formats.
 
+### Fixed
+- Added `Cache-Control: no-store` to `404 Not Found` responses for `?d=404` / `?default=404` requests caused by transient Gravatar errors or rate limiting so proxies and clients do not cache temporary failures.
+
 ### Security
 - Upgraded Go toolchain to `1.27.5` to address Go standard library vulnerabilities.
 

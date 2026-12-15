@@ -18,7 +18,7 @@ Gravatar URL format (`/avatar/<hash>`) is compatible with the service:
 - Optional file extensions in the URL (e.g. `/avatar/<hash>.jpg` or `/avatar/<hash>.png`) are accepted.
 - Both short and full Gravatar query parameter names (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, as well as `initials` and `name`) are parsed using last-value-wins precedence for duplicate or aliased parameters:
   - `s` / `size`: sets the output image width in pixels while preserving aspect ratio (default: `80`, max: `2048`; `0` keeps the original image dimensions).
-  - `d=404` / `default=404`: returns HTTP `404 Not Found` instead of the built-in default avatar when no avatar is found (or when forced via `f=y`).
+  - `d=404` / `default=404`: returns HTTP `404 Not Found` instead of the built-in default avatar when no avatar is found (or when forced via `f=y`); includes `Cache-Control: no-store` when `404` is returned due to a transient Gravatar error or rate limit.
   - `f=y` / `forcedefault=y`: forces the default avatar behavior even when a user avatar exists in LDAP or Gravatar (returns `404 Not Found` when combined with `d=404`).
 
 ## usage (docker)

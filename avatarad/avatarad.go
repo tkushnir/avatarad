@@ -78,6 +78,20 @@ type avatar struct {
 type extFetchResult struct {
 	av        avatar
 	isDefault bool
+	transient bool
+}
+
+type extBytesResult struct {
+	data      []byte
+	isDefault bool
+	cacheable bool
+	transient bool
+}
+
+type avatarResult struct {
+	item    cacheItem
+	status  int
+	noStore bool
 }
 
 type cachedGravatarURL struct {
@@ -126,6 +140,7 @@ const (
 	acceptHeaderValue        = "image/jpeg, image/png"
 	asciiTableSize           = 256
 	avatarCacheControl       = "public, max-age=1800"
+	cacheControlHeader       = "Cache-Control"
 	contentType              = "Content-Type"
 	contentTypeOptionsHeader = "X-Content-Type-Options"
 	contentTypeOptionsValue  = "nosniff"
@@ -174,6 +189,7 @@ const (
 	minAvatarSize            = 1
 	minRefreshMs             = 50
 	noCacheControlValue      = "no-cache, no-store, no-transform, must-revalidate, private, max-age=0"
+	noStoreCacheControl      = "no-store"
 	notReadyBody             = "NOT READY"
 	notReadyBodyLen          = "9"
 	periodicSkipDivisor      = 2
@@ -221,6 +237,7 @@ var (
 	epoch            = time.Unix(0, 0).Format(time.RFC1123)
 	errNotFound      = errors.New("avatar not found")
 	errRenderBusy    = errors.New("avatar render queue busy")
+	errTempNotFound  = errors.New("avatar temporarily not found")
 )
 
 var gravatarClient = &http.Client{
@@ -377,7 +394,7 @@ func purgeExpiredCaches(now time.Time) {
 func writeNoCacheHeaders(w http.ResponseWriter) {
 	hdr := w.Header()
 	hdr.Set("Expires", epoch)
-	hdr.Set("Cache-Control", noCacheControlValue)
+	hdr.Set(cacheControlHeader, noCacheControlValue)
 	hdr.Set("Pragma", "no-cache")
 	hdr.Set("X-Accel-Expires", "0")
 }
@@ -1043,13 +1060,13 @@ func cachedExtResult(cached cacheItem) extFetchResult {
 	}
 }
 
-func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool, bool) {
+func resolveExternalBytes(ctx context.Context, h string) extBytesResult {
 	cleanHash, valid := sanitizeHexHash(h)
 	if !valid {
 		debugLog("invalid × LDAP")
 		debugLog("invalid → default")
 
-		return defaultAvatar, true, false
+		return extBytesResult{data: defaultAvatar, isDefault: true}
 	}
 
 	debugLogPair(cleanHash, logMissLDAP)
@@ -1057,7 +1074,7 @@ func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool, bool) {
 	if !cfg.GravatarEnabled {
 		debugLogPair(cleanHash, logDefault)
 
-		return defaultAvatar, true, false
+		return extBytesResult{data: defaultAvatar, isDefault: true}
 	}
 
 	body, status := fetchGravatar(ctx, cleanHash)
@@ -1065,20 +1082,20 @@ func resolveExternalBytes(ctx context.Context, h string) ([]byte, bool, bool) {
 	case gravatarFound:
 		debugLogPair(cleanHash, logGravatar)
 
-		return body, false, true
+		return extBytesResult{data: body, cacheable: true}
 	case gravatarNotFound:
 		debugLogPair(cleanHash, logMissGravatar)
 		debugLogPair(cleanHash, logDefault)
 
-		return defaultAvatar, true, true
+		return extBytesResult{data: defaultAvatar, isDefault: true, cacheable: true}
 	case gravatarTransientErr:
 		debugLogPair(cleanHash, logMissGravatar)
 		debugLogPair(cleanHash, logDefault)
 
-		return defaultAvatar, true, false
+		return extBytesResult{data: defaultAvatar, isDefault: true, transient: true}
 	}
 
-	return defaultAvatar, true, false
+	return extBytesResult{data: defaultAvatar, isDefault: true, transient: true}
 }
 
 func lookupExtCache(extKey cacheKey, now time.Time) (extFetchResult, bool) {
@@ -1136,28 +1153,30 @@ func doExternalFetch(ctx context.Context, cleanHash string, extKey cacheKey) (an
 		return extFetchResult{
 			av:        avatar{Image: defaultAvatar, LastUpdate: checkNow},
 			isDefault: true,
+			transient: true,
 		}, nil
 	}
 
-	imgBytes, isDefault, cacheable := resolveExternalBytes(sharedCtx, cleanHash)
+	resolved := resolveExternalBytes(sharedCtx, cleanHash)
 
 	writeNow := time.Now()
-	if cacheable {
-		storeExternalCache(extKey, imgBytes, isDefault, writeNow)
+	if resolved.cacheable {
+		storeExternalCache(extKey, resolved.data, resolved.isDefault, writeNow)
 	}
 
 	return extFetchResult{
-		av:        avatar{Image: imgBytes, LastUpdate: writeNow},
-		isDefault: isDefault,
+		av:        avatar{Image: resolved.data, LastUpdate: writeNow},
+		isDefault: resolved.isDefault,
+		transient: resolved.transient,
 	}, nil
 }
 
-func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
+func fetchExternalAvatar(ctx context.Context, cleanHash string) extFetchResult {
 	if !cfg.GravatarEnabled {
 		debugLogPair(cleanHash, logMissLDAP)
 		debugLogPair(cleanHash, logDefault)
 
-		return avatar{Image: defaultAvatar}, true
+		return extFetchResult{av: avatar{Image: defaultAvatar}, isDefault: true}
 	}
 
 	now := time.Now()
@@ -1166,11 +1185,11 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 	if out, ok := lookupExtCache(extKey, now); ok {
 		debugLogPair(cleanHash, logCached)
 
-		return out.av, out.isDefault
+		return out
 	}
 
 	if ctx.Err() != nil {
-		return avatar{Image: defaultAvatar}, true
+		return extFetchResult{av: avatar{Image: defaultAvatar}, isDefault: true, transient: true}
 	}
 
 	ch := sfFetch.DoChan(extKey.singleflightKey(), func() (any, error) {
@@ -1181,17 +1200,17 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
 	case res := <-ch:
 		out, _ := res.Val.(extFetchResult)
 
-		return out.av, out.isDefault
+		return out
 	case <-ctx.Done():
-		return avatar{Image: defaultAvatar}, true
+		return extFetchResult{av: avatar{Image: defaultAvatar}, isDefault: true, transient: true}
 	}
 }
 
-func getAvatar(ctx context.Context, cleanHash string) (avatar, bool) {
+func getAvatar(ctx context.Context, cleanHash string) extFetchResult {
 	if av, found := lookupLDAPAvatarContext(ctx, cleanHash); found {
 		debugLogPair(cleanHash, logCached)
 
-		return av, false
+		return extFetchResult{av: av}
 	}
 
 	return fetchExternalAvatar(ctx, cleanHash)
@@ -1523,8 +1542,12 @@ func renderAndCache(ctx context.Context, key cacheKey, av avatar) (cacheItem, er
 	}
 }
 
-func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams) (cacheItem, error) {
+func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams, transient bool) (cacheItem, error) {
 	if query.defaultParam == defaultParam404 {
+		if transient {
+			return cacheItem{}, errTempNotFound
+		}
+
 		return cacheItem{}, errNotFound
 	}
 
@@ -1535,7 +1558,7 @@ func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams) (cach
 
 func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, error) {
 	if query.forceDefault || hash == defaultCacheHash {
-		return renderDefaultOrNotFound(ctx, query)
+		return renderDefaultOrNotFound(ctx, query, false)
 	}
 
 	key := cacheKey{hash: hash, size: query.size}
@@ -1547,12 +1570,12 @@ func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams
 
 	metrics.renderCacheMisses.Add(1)
 
-	av, isDefault := getAvatar(ctx, hash)
-	if isDefault {
-		return renderDefaultOrNotFound(ctx, query)
+	res := getAvatar(ctx, hash)
+	if res.isDefault {
+		return renderDefaultOrNotFound(ctx, query, res.transient)
 	}
 
-	item, err := renderAndCache(ctx, key, av)
+	item, err := renderAndCache(ctx, key, res.av)
 	if err != nil && !errors.Is(err, errRenderBusy) {
 		extCache.delete(cacheKey{hash: hash, size: rawAvatarKeySize})
 	}
@@ -1560,33 +1583,37 @@ func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams
 	return item, err
 }
 
-func resolveAvatarItem(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, int) {
+func resolveAvatarItem(ctx context.Context, hash string, query avatarQueryParams) avatarResult {
 	item, err := getRenderedAvatar(ctx, hash, query)
 	if err == nil {
-		return item, http.StatusOK
+		return avatarResult{item: item, status: http.StatusOK}
+	}
+
+	if errors.Is(err, errTempNotFound) {
+		return avatarResult{status: http.StatusNotFound, noStore: true}
 	}
 
 	if errors.Is(err, errNotFound) {
-		return cacheItem{}, http.StatusNotFound
+		return avatarResult{status: http.StatusNotFound}
 	}
 
 	if errors.Is(err, errRenderBusy) {
-		return cacheItem{}, http.StatusServiceUnavailable
+		return avatarResult{status: http.StatusServiceUnavailable}
 	}
 
 	currentLogger().Error("failed to render avatar", logKeyError, err)
-	fallback, fbErr := renderDefaultOrNotFound(ctx, query)
+	fallback, fbErr := renderDefaultOrNotFound(ctx, query, false)
 	if fbErr != nil {
 		if errors.Is(fbErr, errNotFound) {
-			return cacheItem{}, http.StatusNotFound
+			return avatarResult{status: http.StatusNotFound}
 		}
 
 		currentLogger().Error("failed to render fallback avatar", logKeyError, fbErr)
 
-		return cacheItem{}, http.StatusInternalServerError
+		return avatarResult{status: http.StatusInternalServerError}
 	}
 
-	return fallback, http.StatusOK
+	return avatarResult{item: fallback, status: http.StatusOK}
 }
 
 func avatarHandler(w http.ResponseWriter, r *http.Request) {
@@ -1601,26 +1628,29 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	query := parseAvatarQuery(r.URL.RawQuery)
 	hash := normalizeRequestHash(r.URL.Path)
 
-	item, status := resolveAvatarItem(r.Context(), hash, query)
-	if status != http.StatusOK {
+	res := resolveAvatarItem(r.Context(), hash, query)
+	if res.status != http.StatusOK {
 		writeSecurityHeaders(w)
-		w.WriteHeader(status)
+		if res.noStore {
+			w.Header().Set(cacheControlHeader, noStoreCacheControl)
+		}
+		w.WriteHeader(res.status)
 
 		return
 	}
 
 	writeSecurityHeaders(w)
-	w.Header().Set("Cache-Control", avatarCacheControl)
-	w.Header().Set("ETag", item.etag)
+	w.Header().Set(cacheControlHeader, avatarCacheControl)
+	w.Header().Set("ETag", res.item.etag)
 
-	if etagMatches(r.Header.Get("If-None-Match"), item.etag) {
+	if etagMatches(r.Header.Get("If-None-Match"), res.item.etag) {
 		w.WriteHeader(http.StatusNotModified)
 
 		return
 	}
 
-	w.Header().Set(contentType, item.contentType)
-	w.Header().Set("Content-Length", item.contentLen)
+	w.Header().Set(contentType, res.item.contentType)
+	w.Header().Set("Content-Length", res.item.contentLen)
 
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
@@ -1628,7 +1658,7 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := w.Write(item.data); err != nil {
+	if _, err := w.Write(res.item.data); err != nil {
 		currentLogger().Error("failed to write avatar response", logKeyError, err)
 	}
 }

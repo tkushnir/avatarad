@@ -2344,17 +2344,20 @@ func TestExternalDirectAndCanceledPaths(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, isDef := fetchExternalAvatar(canceledCtx, validHash); !isDef {
-		t.Errorf("Expected default avatar when context is already canceled")
+	canceledRes := fetchExternalAvatar(canceledCtx, validHash)
+	if !canceledRes.isDefault || !canceledRes.transient {
+		t.Errorf("Expected transient default avatar when context is canceled, got %+v", canceledRes)
 	}
 
-	if _, isDef, cacheable := resolveExternalBytes(context.Background(), "bad-hash"); !isDef || cacheable {
-		t.Errorf("Expected non-cacheable default for invalid hash in resolveExternalBytes")
+	badRes := resolveExternalBytes(context.Background(), "bad-hash")
+	if !badRes.isDefault || badRes.cacheable || badRes.transient {
+		t.Errorf("Expected non-cacheable non-transient default for invalid hash, got %+v", badRes)
 	}
 
 	cfg.GravatarEnabled = false
-	if _, isDef, cacheable := resolveExternalBytes(context.Background(), validHash); !isDef || cacheable {
-		t.Errorf("Expected non-cacheable default when Gravatar disabled in resolveExternalBytes")
+	disabledRes := resolveExternalBytes(context.Background(), validHash)
+	if !disabledRes.isDefault || disabledRes.cacheable || disabledRes.transient {
+		t.Errorf("Expected non-cacheable non-transient default when Gravatar disabled, got %+v", disabledRes)
 	}
 }
 
@@ -3183,6 +3186,11 @@ func TestAvatarHandlerDefault404(t *testing.T) {
 		if tc.wantCT != "" && gotCT != tc.wantCT {
 			t.Errorf("%s %s: Content-Type = %q, want %q", tc.method, tc.target, gotCT, tc.wantCT)
 		}
+
+		if tc.wantCode == http.StatusNotFound && w.Header().Get(cacheControlHeader) != "" {
+			t.Errorf("%s %s: unexpected Cache-Control = %q",
+				tc.method, tc.target, w.Header().Get(cacheControlHeader))
+		}
 	}
 }
 
@@ -3219,6 +3227,11 @@ func TestAvatarHandlerForceDefault(t *testing.T) {
 		gotCT := w.Header().Get(contentType)
 		if tc.wantCT != "" && gotCT != tc.wantCT {
 			t.Errorf("%s %s: Content-Type = %q, want %q", tc.method, tc.target, gotCT, tc.wantCT)
+		}
+
+		if tc.wantCode == http.StatusNotFound && w.Header().Get(cacheControlHeader) != "" {
+			t.Errorf("%s %s: unexpected Cache-Control = %q",
+				tc.method, tc.target, w.Header().Get(cacheControlHeader))
 		}
 	}
 }
@@ -3435,5 +3448,143 @@ func TestInvalidateLDAPCacheExtendedKeys(t *testing.T) {
 
 	if _, ok := renderCache.get(keepKey, now); !ok {
 		t.Errorf("Expected unrelated hash entry to remain in renderCache")
+	}
+}
+
+func setupGravatarMockTest(t *testing.T, gravatarURL string, rps int) {
+	t.Helper()
+
+	prevCfg := cfg
+	prevMaxTime := maxTime
+	prevSnap := ldapCache.Load()
+	t.Cleanup(func() {
+		cfg = prevCfg
+		maxTime = prevMaxTime
+		resetCaches()
+		ldapCache.Store(prevSnap)
+	})
+
+	cfg.GravatarEnabled = true
+	cfg.GravatarURL = gravatarURL
+	cfg.GravatarRPS = rps
+	maxTime = defaultCacheTTL
+
+	resetCaches()
+	ldapCache.Store(&ldapSnapshot{entries: map[string]avatar{}, updatedAt: time.Now()})
+}
+
+func doAvatarRequest(method, target string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(context.Background(), method, target, nil)
+	avatarHandler(w, r)
+
+	return w
+}
+
+func assertAvatarStatusAndCC(t *testing.T, method, target string, wantCode int, wantCC string) {
+	t.Helper()
+
+	w := doAvatarRequest(method, target)
+	if w.Code != wantCode || w.Header().Get(cacheControlHeader) != wantCC {
+		t.Errorf("%s %s: got code=%d Cache-Control=%q, want %d %q",
+			method, target, w.Code, w.Header().Get(cacheControlHeader), wantCode, wantCC)
+	}
+}
+
+func TestAvatarHandlerDefault404TransientGravatarError(t *testing.T) {
+	const (
+		avatarPath    = "/avatar/"
+		query404      = "?d=404"
+		transientHash = "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4"
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	var failUpstream atomic.Bool
+	failUpstream.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+
+			return
+		}
+
+		w.Header().Set(contentType, mimePng)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	assertAvatarStatusAndCC(t, http.MethodGet, avatarPath+transientHash+query404,
+		http.StatusNotFound, noStoreCacheControl)
+	assertAvatarStatusAndCC(t, http.MethodHead, avatarPath+transientHash+"?default=404",
+		http.StatusNotFound, noStoreCacheControl)
+	assertAvatarStatusAndCC(t, http.MethodGet, avatarPath+transientHash,
+		http.StatusOK, avatarCacheControl)
+
+	failUpstream.Store(false)
+	wOK := doAvatarRequest(http.MethodGet, avatarPath+transientHash+query404)
+	if wOK.Code != http.StatusOK || wOK.Header().Get(contentType) != mimePng {
+		t.Errorf("after recovery: got code=%d ct=%q, want 200 %q",
+			wOK.Code, wOK.Header().Get(contentType), mimePng)
+	}
+}
+
+func TestAvatarHandlerDefault404DefinitiveGravatarMiss(t *testing.T) {
+	const (
+		avatarPath       = "/avatar/"
+		query404         = "?d=404"
+		missingHash      = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+		definitiveChecks = 2
+	)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	for range definitiveChecks {
+		assertAvatarStatusAndCC(t, http.MethodGet, avatarPath+missingHash+query404, http.StatusNotFound, "")
+	}
+
+	if got := hits.Load(); got != 1 {
+		t.Errorf("Expected definitive 404 to be served from extNegCache after 1 hit, got %d hits", got)
+	}
+}
+
+func TestAvatarHandlerDefault404GravatarRateLimited(t *testing.T) {
+	const (
+		avatarPath = "/avatar/"
+		query404   = "?d=404"
+		hashA      = "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6"
+		hashB      = "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7"
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(contentType, mimePng)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, 1)
+
+	w1 := doAvatarRequest(http.MethodGet, avatarPath+hashA+query404)
+	if w1.Code != http.StatusOK || w1.Header().Get(contentType) != mimePng {
+		t.Fatalf("first request: got code=%d ct=%q, want 200 %q",
+			w1.Code, w1.Header().Get(contentType), mimePng)
+	}
+
+	assertAvatarStatusAndCC(t, http.MethodGet, avatarPath+hashB+query404,
+		http.StatusNotFound, noStoreCacheControl)
+
+	negKey := cacheKey{hash: hashB, size: rawAvatarKeySize}
+	if _, ok := extNegCache.get(negKey, time.Now()); ok {
+		t.Errorf("Expected rate-limited hash not to be stored in extNegCache")
 	}
 }
