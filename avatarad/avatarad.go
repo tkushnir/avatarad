@@ -157,6 +157,7 @@ const (
 	defaultNegCacheMaxMem    = mebibyte
 	defaultParam404          = "404"
 	defaultParamBlank        = "blank"
+	defaultParamIdenticon    = "identicon"
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
@@ -1610,7 +1611,12 @@ func renderBlankAvatar(ctx context.Context, size int) (cacheItem, error) {
 	})
 }
 
-func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams, transient bool) (cacheItem, error) {
+func renderDefaultOrNotFound(
+	ctx context.Context,
+	hash string,
+	query avatarQueryParams,
+	transient bool,
+) (cacheItem, error) {
 	switch {
 	case query.defaultParam == defaultParam404:
 		if transient {
@@ -1620,6 +1626,8 @@ func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams, trans
 		return cacheItem{}, errNotFound
 	case strings.EqualFold(query.defaultParam, defaultParamBlank):
 		return renderBlankAvatar(ctx, query.size)
+	case strings.EqualFold(query.defaultParam, defaultParamIdenticon):
+		return renderIdenticonAvatar(ctx, hash, query.size)
 	default:
 		key := cacheKey{hash: defaultCacheHash, size: query.size}
 
@@ -1629,7 +1637,7 @@ func renderDefaultOrNotFound(ctx context.Context, query avatarQueryParams, trans
 
 func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams) (cacheItem, error) {
 	if query.forceDefault || hash == defaultCacheHash {
-		return renderDefaultOrNotFound(ctx, query, false)
+		return renderDefaultOrNotFound(ctx, hash, query, false)
 	}
 
 	key := cacheKey{hash: hash, size: query.size}
@@ -1643,7 +1651,7 @@ func getRenderedAvatar(ctx context.Context, hash string, query avatarQueryParams
 
 	res := getAvatar(ctx, hash)
 	if res.isDefault {
-		return renderDefaultOrNotFound(ctx, query, res.transient)
+		return renderDefaultOrNotFound(ctx, hash, query, res.transient)
 	}
 
 	item, err := renderAndCache(ctx, key, res.av)
@@ -1673,7 +1681,7 @@ func resolveAvatarItem(ctx context.Context, hash string, query avatarQueryParams
 	}
 
 	currentLogger().Error("failed to render avatar", logKeyError, err)
-	fallback, fbErr := renderDefaultOrNotFound(ctx, query, false)
+	fallback, fbErr := renderDefaultOrNotFound(ctx, hash, query, false)
 	if fbErr != nil {
 		if errors.Is(fbErr, errNotFound) {
 			return avatarResult{status: http.StatusNotFound}

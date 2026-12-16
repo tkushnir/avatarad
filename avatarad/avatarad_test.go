@@ -3840,3 +3840,327 @@ func TestRenderBlankBytesBusyAndSizeBounds(t *testing.T) {
 		t.Errorf("Expected errRenderBusy from renderBlankBytes, got %v", busyErr)
 	}
 }
+
+func assertIdenticonSymmetryAndOpacity(t *testing.T, img image.Image, dim int) int {
+	t.Helper()
+
+	const (
+		opaqueAlpha  = 0xffff
+		rgbaChannels = 4
+	)
+
+	bounds := img.Bounds()
+	last := dim - 1
+	colors := make(map[[rgbaChannels]uint32]struct{})
+
+	for y := range dim {
+		for x := range dim {
+			r0, g0, b0, a0 := img.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+			r1, g1, b1, a1 := img.At(bounds.Min.X+last-y, bounds.Min.Y+x).RGBA()
+			c0 := [rgbaChannels]uint32{r0, g0, b0, a0}
+			c1 := [rgbaChannels]uint32{r1, g1, b1, a1}
+			if a0 != opaqueAlpha || c0 != c1 {
+				t.Fatalf("pixel (%d,%d) = %v, rot90 = %v; want opaque 4-fold symmetry", x, y, c0, c1)
+			}
+
+			colors[c0] = struct{}{}
+		}
+	}
+
+	return len(colors)
+}
+
+func assertIdenticonPNG(t *testing.T, body []byte, wantDim int) {
+	t.Helper()
+
+	const minIdenticonColors = 2
+
+	img, format, err := image.Decode(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("image.Decode failed: %v", err)
+	}
+
+	bounds := img.Bounds()
+	if format != strPng || bounds.Dx() != wantDim || bounds.Dy() != wantDim {
+		t.Fatalf("got %q %dx%d, want %q %dx%d", format, bounds.Dx(), bounds.Dy(), strPng, wantDim, wantDim)
+	}
+
+	numColors := assertIdenticonSymmetryAndOpacity(t, img, wantDim)
+	if wantDim >= identiconGridCells && numColors < minIdenticonColors {
+		t.Fatalf("identicon %dx%d has %d unique colors, want >= %d",
+			wantDim, wantDim, numColors, minIdenticonColors)
+	}
+}
+
+func TestIdenticonGeneratorShapesColorsAndSymmetry(t *testing.T) {
+	const (
+		cellSpan  = 32
+		halfCell  = 16
+		sizeSmall = 1
+		sizeOdd   = 63
+		sizeEven  = 80
+		negVal    = -7
+		posVal    = 7
+	)
+
+	if absInt(negVal) != posVal || absInt(posVal) != posVal {
+		t.Fatalf("absInt unexpected result: got %d and %d", absInt(negVal), absInt(posVal))
+	}
+
+	for idx, shapeFn := range identiconShapes {
+		filled := 0
+		total := 0
+		for v := 1; v < cellSpan; v += identiconSubStep {
+			for u := 1; u < cellSpan; u += identiconSubStep {
+				total++
+				if shapeFn(u, v, cellSpan, halfCell) {
+					filled++
+				}
+			}
+		}
+
+		if filled == 0 || filled == total {
+			t.Errorf("shape %d is degenerate: filled %d/%d", idx, filled, total)
+		}
+	}
+
+	hues := []float64{0.0, 0.15, 0.35, 0.55, 0.75, 0.92}
+	lights := []float64{0.35, 0.65}
+	for _, h := range hues {
+		for _, l := range lights {
+			c := hslToRGBA(h, identiconSatMin, l)
+			if c.A != identiconAlphaOpaque {
+				t.Errorf("hslToRGBA(%v, %v) alpha = %d, want %d", h, l, c.A, identiconAlphaOpaque)
+			}
+		}
+	}
+
+	for _, sz := range []int{sizeSmall, sizeOdd, sizeEven} {
+		raw, err := generateIdenticonPNG("00000000000000000000000000000000", sz)
+		if err != nil {
+			t.Fatalf("generateIdenticonPNG(size=%d) failed: %v", sz, err)
+		}
+
+		assertIdenticonPNG(t, raw, sz)
+	}
+}
+
+func TestAvatarHandlerDefaultIdenticon(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "91919191919191919191919191919191"
+		missingHash  = "92929292929292929292929292929292"
+		corruptHash  = "93939393939393939393939393939393"
+		qIdent48     = "?d=identicon&s=48"
+		size32       = 32
+		size48       = 48
+		size63       = 63
+		size64       = 64
+	)
+
+	setupDefaultParamTest(t, existingHash, corruptHash)
+
+	tests := []struct {
+		target  string
+		wantDim int
+	}{
+		{avatarPrefix + missingHash + "?d=identicon", defaultAvatarSize},
+		{avatarPrefix + missingHash + "?default=identicon&s=64", size64},
+		{avatarPrefix + missingHash + "?d=IDENTICON&size=63", size63},
+		{avatarPrefix + missingHash + "?d=identicon&s=0", defaultAvatarSize},
+		{avatarPrefix + "invalid" + qIdent48, size48},
+		{avatarPrefix + qIdent48, size48},
+		{avatarPrefix + corruptHash + qIdent48, size48},
+		{avatarPrefix + existingHash + "?d=identicon&f=y&s=64", size64},
+		{avatarPrefix + existingHash + "?default=identicon&forcedefault=Y&s=64", size64},
+		{avatarPrefix + missingHash + "?d=404&default=identicon&s=32", size32},
+	}
+
+	for _, tc := range tests {
+		w := doAvatarRequest(http.MethodGet, tc.target)
+		if w.Code != http.StatusOK || w.Header().Get(contentType) != mimePng {
+			t.Fatalf("GET %s: got code=%d ct=%q, want 200 %q",
+				tc.target, w.Code, w.Header().Get(contentType), mimePng)
+		}
+
+		if cc := w.Header().Get(cacheControlHeader); cc != avatarCacheControl {
+			t.Errorf("GET %s: Cache-Control = %q, want %q", tc.target, cc, avatarCacheControl)
+		}
+
+		assertIdenticonPNG(t, w.Body.Bytes(), tc.wantDim)
+	}
+}
+
+func TestAvatarHandlerDefaultIdenticonDeterminismAndPrecedence(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
+		hashLowerMD5 = "d41d8cd98f00b204e9800998ecf8427e"
+		hashUpperMD5 = "D41D8CD98F00B204E9800998ECF8427E"
+		shaA         = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		shaB         = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b856"
+		qIdent64     = "?d=identicon&s=64"
+	)
+
+	setupDefaultParamTest(t, existingHash, "")
+
+	wLower := doAvatarRequest(http.MethodGet, avatarPrefix+hashLowerMD5+qIdent64)
+	wUpper := doAvatarRequest(http.MethodGet, avatarPrefix+hashUpperMD5+qIdent64)
+	if !bytes.Equal(wLower.Body.Bytes(), wUpper.Body.Bytes()) {
+		t.Errorf("Expected uppercase and lowercase MD5 hash to produce identical identicon")
+	}
+
+	wShaA := doAvatarRequest(http.MethodGet, avatarPrefix+shaA+qIdent64)
+	wShaB := doAvatarRequest(http.MethodGet, avatarPrefix+shaB+qIdent64)
+	if bytes.Equal(wShaA.Body.Bytes(), wShaB.Body.Bytes()) {
+		t.Errorf("Expected distinct SHA-256 hashes differing in last hex char to produce distinct identicons")
+	}
+
+	wForcedUser := doAvatarRequest(http.MethodGet, avatarPrefix+existingHash+"?d=identicon&f=y&s=64")
+	if bytes.Equal(wForcedUser.Body.Bytes(), wLower.Body.Bytes()) {
+		t.Errorf("Expected forced identicon for existingHash to differ from hashLowerMD5 identicon")
+	}
+
+	wRealUser := doAvatarRequest(http.MethodGet, avatarPrefix+existingHash+qIdent64)
+	if wRealUser.Code != http.StatusOK || bytes.Equal(wRealUser.Body.Bytes(), wForcedUser.Body.Bytes()) {
+		t.Errorf("Expected existing user without f=y to return real LDAP avatar rather than identicon")
+	}
+
+	assertAvatarStatusAndCC(t, http.MethodGet, avatarPrefix+hashLowerMD5+"?d=identicon&default=404",
+		http.StatusNotFound, "")
+
+	etag := wLower.Header().Get("ETag")
+	wHead := doAvatarRequest(http.MethodHead, avatarPrefix+hashLowerMD5+qIdent64)
+	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 || wHead.Header().Get("ETag") != etag {
+		t.Errorf("HEAD identicon: code=%d bodyLen=%d etag=%q, want 200 0 %q",
+			wHead.Code, wHead.Body.Len(), wHead.Header().Get("ETag"), etag)
+	}
+
+	target304 := avatarPrefix + hashLowerMD5 + qIdent64
+	w304 := httptest.NewRecorder()
+	r304 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, target304, nil)
+	r304.Header.Set("If-None-Match", etag)
+	avatarHandler(w304, r304)
+	if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 {
+		t.Errorf("If-None-Match identicon: code=%d bodyLen=%d, want 304 0", w304.Code, w304.Body.Len())
+	}
+}
+
+func TestAvatarHandlerDefaultIdenticonCachingAndInvalidHashes(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4"
+		missingA     = "b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5"
+		missingB     = "b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6"
+		qIdent48     = "?default=identicon&s=48"
+		size48       = 48
+	)
+
+	setupDefaultParamTest(t, existingHash, "")
+
+	before := metrics.rendersTotal.Load()
+	wA1 := doAvatarRequest(http.MethodGet, avatarPrefix+missingA+qIdent48)
+	afterA1 := metrics.rendersTotal.Load()
+	if wA1.Code != http.StatusOK || afterA1 != before+1 {
+		t.Fatalf("first identicon render: code=%d renders=%d, want 200 and %d", wA1.Code, afterA1, before+1)
+	}
+
+	keyA := cacheKey{hash: missingA, size: size48, defaultParam: defaultParamIdenticon}
+	if _, ok := renderCache.get(keyA, time.Now()); !ok {
+		t.Errorf("Expected identicon to be cached under %+v", keyA)
+	}
+
+	wA2 := doAvatarRequest(http.MethodGet, avatarPrefix+missingA+qIdent48)
+	if metrics.rendersTotal.Load() != afterA1 || !bytes.Equal(wA1.Body.Bytes(), wA2.Body.Bytes()) {
+		t.Errorf("Expected repeat request for same hash to hit renderCache without re-rendering")
+	}
+
+	wB := doAvatarRequest(http.MethodGet, avatarPrefix+missingB+qIdent48)
+	if bytes.Equal(wA1.Body.Bytes(), wB.Body.Bytes()) {
+		t.Errorf("Expected distinct missing hashes to produce distinct cached identicons")
+	}
+
+	beforeInv := metrics.rendersTotal.Load()
+	wInv1 := doAvatarRequest(http.MethodGet, avatarPrefix+"bad-hash-one"+qIdent48)
+	wInv2 := doAvatarRequest(http.MethodGet, avatarPrefix+"bad-hash-two"+qIdent48)
+	if metrics.rendersTotal.Load() != beforeInv+1 || !bytes.Equal(wInv1.Body.Bytes(), wInv2.Body.Bytes()) {
+		t.Errorf("Expected invalid hashes to share single defaultCacheHash identicon entry")
+	}
+
+	wDef := doAvatarRequest(http.MethodGet, avatarPrefix+missingA+"?s=48")
+	if wDef.Header().Get(contentType) != mimeJpeg {
+		t.Errorf("Expected default.jpg cache key to stay isolated from identicon, got ct=%q",
+			wDef.Header().Get(contentType))
+	}
+}
+
+func TestAvatarHandlerDefaultIdenticonGravatar(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		foundHash    = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+		missingHash  = "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
+		qIdent48     = "?d=identicon&size=48"
+		size48       = 48
+		wantTwoHits  = 2
+	)
+
+	pngBytes := makeSmallTestPNG(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/"+foundHash {
+			w.Header().Set(contentType, mimePng)
+			_, _ = w.Write(pngBytes)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	wForced := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=identicon&f=y&size=48")
+	if wForced.Code != http.StatusOK || hits.Load() != 0 {
+		t.Fatalf("forced identicon: code=%d hits=%d, want 200 and 0 hits", wForced.Code, hits.Load())
+	}
+
+	assertIdenticonPNG(t, wForced.Body.Bytes(), size48)
+
+	for range wantTwoHits {
+		wMiss := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+qIdent48)
+		if wMiss.Code != http.StatusOK || !bytes.Equal(wMiss.Body.Bytes(), wForced.Body.Bytes()) {
+			t.Fatalf("gravatar miss identicon: code=%d, expected same hash identicon", wMiss.Code)
+		}
+	}
+
+	if got := hits.Load(); got != 1 {
+		t.Errorf("Expected 1 Gravatar hit for missing hash, got %d", got)
+	}
+
+	wFound := doAvatarRequest(http.MethodGet, avatarPrefix+foundHash+qIdent48)
+	if wFound.Code != http.StatusOK || hits.Load() != wantTwoHits ||
+		bytes.Equal(wFound.Body.Bytes(), wForced.Body.Bytes()) {
+		t.Errorf("Expected real Gravatar avatar for found hash, code=%d hits=%d", wFound.Code, hits.Load())
+	}
+}
+
+func TestRenderIdenticonBytesBusy(t *testing.T) {
+	const targetHash = "f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3"
+
+	for range maxConcurrentRenders {
+		renderSem <- struct{}{}
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, busyErr := renderIdenticonBytes(canceledCtx, targetHash, defaultAvatarSize, time.Now())
+	for range maxConcurrentRenders {
+		<-renderSem
+	}
+
+	if !errors.Is(busyErr, errRenderBusy) {
+		t.Errorf("Expected errRenderBusy from renderIdenticonBytes, got %v", busyErr)
+	}
+}
