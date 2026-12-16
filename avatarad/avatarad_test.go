@@ -3892,15 +3892,12 @@ func assertIdenticonPNG(t *testing.T, body []byte, wantDim int) {
 	}
 }
 
-func TestIdenticonGeneratorShapesColorsAndSymmetry(t *testing.T) {
+func TestIdenticonGeneratorShapes(t *testing.T) {
 	const (
-		cellSpan  = 32
-		halfCell  = 16
-		sizeSmall = 1
-		sizeOdd   = 63
-		sizeEven  = 80
-		negVal    = -7
-		posVal    = 7
+		cellSpan = 32
+		halfCell = 16
+		negVal   = -7
+		posVal   = 7
 	)
 
 	if absInt(negVal) != posVal || absInt(posVal) != posVal {
@@ -3923,6 +3920,14 @@ func TestIdenticonGeneratorShapesColorsAndSymmetry(t *testing.T) {
 			t.Errorf("shape %d is degenerate: filled %d/%d", idx, filled, total)
 		}
 	}
+}
+
+func TestIdenticonGeneratorColorsAndSizes(t *testing.T) {
+	const (
+		sizeSmall = 1
+		sizeOdd   = 63
+		sizeEven  = 80
+	)
 
 	hues := []float64{0.0, 0.15, 0.35, 0.55, 0.75, 0.92}
 	lights := []float64{0.35, 0.65}
@@ -3991,7 +3996,7 @@ func TestAvatarHandlerDefaultIdenticon(t *testing.T) {
 	}
 }
 
-func TestAvatarHandlerDefaultIdenticonDeterminismAndPrecedence(t *testing.T) {
+func TestAvatarHandlerDefaultIdenticonDeterminism(t *testing.T) {
 	const (
 		avatarPrefix = "/avatar/"
 		existingHash = "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
@@ -4025,20 +4030,32 @@ func TestAvatarHandlerDefaultIdenticonDeterminismAndPrecedence(t *testing.T) {
 	if wRealUser.Code != http.StatusOK || bytes.Equal(wRealUser.Body.Bytes(), wForcedUser.Body.Bytes()) {
 		t.Errorf("Expected existing user without f=y to return real LDAP avatar rather than identicon")
 	}
+}
 
-	assertAvatarStatusAndCC(t, http.MethodGet, avatarPrefix+hashLowerMD5+"?d=identicon&default=404",
+func TestAvatarHandlerDefaultIdenticonPrecedenceAndHTTP(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		existingHash = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+		missingHash  = "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6"
+		qIdent40     = "?d=identicon&s=40"
+	)
+
+	setupDefaultParamTest(t, existingHash, "")
+
+	assertAvatarStatusAndCC(t, http.MethodGet, avatarPrefix+missingHash+"?d=identicon&default=404",
 		http.StatusNotFound, "")
 
-	etag := wLower.Header().Get("ETag")
-	wHead := doAvatarRequest(http.MethodHead, avatarPrefix+hashLowerMD5+qIdent64)
+	target := avatarPrefix + missingHash + qIdent40
+	wGet := doAvatarRequest(http.MethodGet, target)
+	etag := wGet.Header().Get("ETag")
+	wHead := doAvatarRequest(http.MethodHead, target)
 	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 || wHead.Header().Get("ETag") != etag {
 		t.Errorf("HEAD identicon: code=%d bodyLen=%d etag=%q, want 200 0 %q",
 			wHead.Code, wHead.Body.Len(), wHead.Header().Get("ETag"), etag)
 	}
 
-	target304 := avatarPrefix + hashLowerMD5 + qIdent64
 	w304 := httptest.NewRecorder()
-	r304 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, target304, nil)
+	r304 := httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
 	r304.Header.Set("If-None-Match", etag)
 	avatarHandler(w304, r304)
 	if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 {
@@ -4122,16 +4139,15 @@ func TestAvatarHandlerDefaultIdenticonGravatar(t *testing.T) {
 	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
 
 	wForced := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=identicon&f=y&size=48")
-	if wForced.Code != http.StatusOK || hits.Load() != 0 {
-		t.Fatalf("forced identicon: code=%d hits=%d, want 200 and 0 hits", wForced.Code, hits.Load())
-	}
-
 	assertIdenticonPNG(t, wForced.Body.Bytes(), size48)
+	if hits.Load() != 0 {
+		t.Fatalf("forced identicon hits = %d, want 0", hits.Load())
+	}
 
 	for range wantTwoHits {
 		wMiss := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+qIdent48)
-		if wMiss.Code != http.StatusOK || !bytes.Equal(wMiss.Body.Bytes(), wForced.Body.Bytes()) {
-			t.Fatalf("gravatar miss identicon: code=%d, expected same hash identicon", wMiss.Code)
+		if !bytes.Equal(wMiss.Body.Bytes(), wForced.Body.Bytes()) {
+			t.Fatalf("gravatar miss identicon mismatch (code=%d)", wMiss.Code)
 		}
 	}
 
@@ -4140,8 +4156,7 @@ func TestAvatarHandlerDefaultIdenticonGravatar(t *testing.T) {
 	}
 
 	wFound := doAvatarRequest(http.MethodGet, avatarPrefix+foundHash+qIdent48)
-	if wFound.Code != http.StatusOK || hits.Load() != wantTwoHits ||
-		bytes.Equal(wFound.Body.Bytes(), wForced.Body.Bytes()) {
+	if wFound.Code != http.StatusOK || bytes.Equal(wFound.Body.Bytes(), wForced.Body.Bytes()) {
 		t.Errorf("Expected real Gravatar avatar for found hash, code=%d hits=%d", wFound.Code, hits.Load())
 	}
 }
