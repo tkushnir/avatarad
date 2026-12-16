@@ -39,6 +39,41 @@ variables:
       - PRG_VERSION=1.0.0
       - CI_PIPELINE_NUMBER=${CI_PIPELINE_NUMBER}
 
+clone:
+  - name: clone
+    image: woodpeckerci/plugin-git
+    settings:
+      lfs: false
+  - name: clone lfs
+    image: woodpeckerci/plugin-git
+    commands:
+      - |
+        set -eu
+        git config --global --add safe.directory "$$CI_WORKSPACE"
+        if ! git lfs fetch; then
+          if [ -n "$${CI_COMMIT_PULL_REQUEST:-}" ]; then
+            PR_API="$${CI_FORGE_URL}/api/v1/repos/$${CI_REPO}/pulls/$${CI_COMMIT_PULL_REQUEST}"
+            if command -v curl >/dev/null 2>&1; then
+              curl -fsSL "$$PR_API" -o /tmp/pr.json
+            else
+              wget -qO /tmp/pr.json "$$PR_API"
+            fi
+            PR_HEAD_URL=$$(tr '{},' '\n' < /tmp/pr.json \
+              | sed -n 's/^"clone_url":"\([^"]*\)"/\1/p' \
+              | grep -vxF "$$CI_REPO_CLONE_URL" \
+              | head -n 1 || true)
+            rm -f /tmp/pr.json
+            if [ -n "$$PR_HEAD_URL" ]; then
+              git -c lfs.url="$${PR_HEAD_URL%/}/info/lfs" lfs fetch
+            else
+              exit 1
+            fi
+          else
+            exit 1
+          fi
+        fi
+        git lfs checkout
+
 services:
   - name: ldapsrv
     image: osixia/openldap:1.5.0

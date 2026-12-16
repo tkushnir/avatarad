@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support for Gravatar query parameters `d=404`/`default=404` (returns `404 Not Found` when no avatar is found) and `f=y`/`forcedefault=y` (forces default behavior without LDAP or Gravatar lookup).
 - Native support for `d=blank`/`default=blank` generating and caching a transparent PNG image of the requested size without external Gravatar calls.
 - Native support for `d=identicon`/`default=identicon` generating and caching deterministic 4×4 geometric identicon PNGs with 4-fold rotational symmetry without external Gravatar calls.
+- Native support for `d=mp`/`d=mm` (`default=mp`/`default=mm`) using a unified embedded Mystery Person silhouette PNG (`default.png`, replacing `default.jpg`) without external Gravatar calls.
 
 ### Changed
 - Unified zero-allocation avatar query parameter parsing (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, `initials`, `name`) with last-value precedence.

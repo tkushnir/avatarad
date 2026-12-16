@@ -158,6 +158,8 @@ const (
 	defaultParam404          = "404"
 	defaultParamBlank        = "blank"
 	defaultParamIdenticon    = "identicon"
+	defaultParamMM           = "mm"
+	defaultParamMP           = "mp"
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
@@ -217,7 +219,7 @@ var (
 		MaxConcurrentRenders:   maxConcurrentRenders,
 		MaxConcurrentGravatar:  maxConcurrentGravatar,
 	}
-	//go:embed media/default.jpg
+	//go:embed media/default.png
 	defaultAvatar    []byte
 	appLogger        atomic.Pointer[slog.Logger]
 	debugEnabled     atomic.Bool
@@ -1611,22 +1613,37 @@ func renderBlankAvatar(ctx context.Context, size int) (cacheItem, error) {
 	})
 }
 
+func canonicalNativeDefault(raw string) string {
+	switch {
+	case raw == defaultParam404:
+		return defaultParam404
+	case strings.EqualFold(raw, defaultParamBlank):
+		return defaultParamBlank
+	case strings.EqualFold(raw, defaultParamIdenticon):
+		return defaultParamIdenticon
+	case raw == "" || strings.EqualFold(raw, defaultParamMP) || strings.EqualFold(raw, defaultParamMM):
+		return defaultParamMP
+	default:
+		return ""
+	}
+}
+
 func renderDefaultOrNotFound(
 	ctx context.Context,
 	hash string,
 	query avatarQueryParams,
 	transient bool,
 ) (cacheItem, error) {
-	switch {
-	case query.defaultParam == defaultParam404:
+	switch canonicalNativeDefault(query.defaultParam) {
+	case defaultParam404:
 		if transient {
 			return cacheItem{}, errTempNotFound
 		}
 
 		return cacheItem{}, errNotFound
-	case strings.EqualFold(query.defaultParam, defaultParamBlank):
+	case defaultParamBlank:
 		return renderBlankAvatar(ctx, query.size)
-	case strings.EqualFold(query.defaultParam, defaultParamIdenticon):
+	case defaultParamIdenticon:
 		return renderIdenticonAvatar(ctx, hash, query.size)
 	default:
 		key := cacheKey{hash: defaultCacheHash, size: query.size}
