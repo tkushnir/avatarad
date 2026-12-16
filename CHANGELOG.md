@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native support for `d=blank`/`default=blank` generating and caching a transparent PNG image of the requested size without external Gravatar calls.
 - Native support for `d=identicon`/`default=identicon` generating and caching deterministic 4×4 geometric identicon PNGs with 4-fold rotational symmetry without external Gravatar calls.
 - Native support for `d=mp`/`d=mm` (`default=mp`/`default=mm`) using a unified embedded Mystery Person silhouette PNG (`default.png`, replacing `default.jpg`) without external Gravatar calls.
+- Proxying of non-native Gravatar built-in generators (`monsterid`, `wavatar`, `retro`, `robohash`, `initials` with URL-encoded `initials`/`name`, `color`) to `GRAVATAR_URL` when `GRAVATAR_ENABLED=true`, with extended `extCache`/`renderCache` keying and local fallback to `default.png` when disabled or unavailable.
 
 ### Changed
 - Unified zero-allocation avatar query parameter parsing (`s`/`size`, `d`/`default`, `f`/`forcedefault`, `r`/`rating`, `initials`, `name`) with last-value precedence.

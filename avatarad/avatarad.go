@@ -157,9 +157,15 @@ const (
 	defaultNegCacheMaxMem    = mebibyte
 	defaultParam404          = "404"
 	defaultParamBlank        = "blank"
+	defaultParamColor        = "color"
 	defaultParamIdenticon    = "identicon"
+	defaultParamInitials     = "initials"
 	defaultParamMM           = "mm"
 	defaultParamMP           = "mp"
+	defaultParamMonsterID    = "monsterid"
+	defaultParamRetro        = "retro"
+	defaultParamRobohash     = "robohash"
+	defaultParamWavatar      = "wavatar"
 	defaultReadTimeout       = 5
 	defaultTimeout           = 3
 	defaultWriteTimeout      = 10
@@ -954,8 +960,36 @@ func classifyGravatarHeadAndRead(res *http.Response) ([]byte, gravatarStatus) {
 	}
 }
 
-func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, gravatarStatus) {
-	safeHash, valid := sanitizeHexHash(cleanHash)
+func buildGravatarRequestURL(baseURL, safeHash string, extKey cacheKey) string {
+	if extKey.defaultParam == "" {
+		return baseURL + "/" + safeHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound)
+	}
+
+	var b strings.Builder
+	_, _ = b.WriteString(baseURL)
+	_ = b.WriteByte('/')
+	_, _ = b.WriteString(safeHash)
+	_, _ = b.WriteString("?s=490&d=")
+	_, _ = b.WriteString(url.QueryEscape(extKey.defaultParam))
+	_, _ = b.WriteString("&f=y")
+
+	if extKey.defaultParam == defaultParamInitials {
+		if extKey.initials != "" {
+			_, _ = b.WriteString("&initials=")
+			_, _ = b.WriteString(url.QueryEscape(extKey.initials))
+		}
+
+		if extKey.name != "" {
+			_, _ = b.WriteString("&name=")
+			_, _ = b.WriteString(url.QueryEscape(extKey.name))
+		}
+	}
+
+	return b.String()
+}
+
+func fetchGravatarWithKey(ctx context.Context, extKey cacheKey) ([]byte, gravatarStatus) {
+	safeHash, valid := sanitizeHexHash(extKey.hash)
 	if !valid {
 		return nil, gravatarNotFound
 	}
@@ -973,7 +1007,7 @@ func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, gravatarStatu
 	}
 	defer func() { <-gravatarSem }()
 
-	reqURL := baseURL + "/" + safeHash + "?s=490&d=" + strconv.Itoa(http.StatusNotFound)
+	reqURL := buildGravatarRequestURL(baseURL, safeHash, extKey)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil) // #nosec G704
 	if err != nil {
 		return nil, gravatarTransientErr
@@ -995,6 +1029,10 @@ func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, gravatarStatu
 	}
 
 	return data, status
+}
+
+func fetchGravatar(ctx context.Context, cleanHash string) ([]byte, gravatarStatus) {
+	return fetchGravatarWithKey(ctx, cacheKey{hash: cleanHash, size: rawAvatarKeySize})
 }
 
 func ensureFreshLDAPSnapshot(ctx context.Context) *ldapSnapshot {
@@ -1067,8 +1105,8 @@ func cachedExtResult(cached cacheItem) extFetchResult {
 	}
 }
 
-func resolveExternalBytes(ctx context.Context, h string) extBytesResult {
-	cleanHash, valid := sanitizeHexHash(h)
+func resolveExternalBytesWithKey(ctx context.Context, extKey cacheKey) extBytesResult {
+	cleanHash, valid := sanitizeHexHash(extKey.hash)
 	if !valid {
 		debugLog("invalid × LDAP")
 		debugLog("invalid → default")
@@ -1084,7 +1122,8 @@ func resolveExternalBytes(ctx context.Context, h string) extBytesResult {
 		return extBytesResult{data: defaultAvatar, isDefault: true}
 	}
 
-	body, status := fetchGravatar(ctx, cleanHash)
+	extKey.hash = cleanHash
+	body, status := fetchGravatarWithKey(ctx, extKey)
 	switch status {
 	case gravatarFound:
 		debugLogPair(cleanHash, logGravatar)
@@ -1103,6 +1142,10 @@ func resolveExternalBytes(ctx context.Context, h string) extBytesResult {
 	}
 
 	return extBytesResult{data: defaultAvatar, isDefault: true, transient: true}
+}
+
+func resolveExternalBytes(ctx context.Context, h string) extBytesResult {
+	return resolveExternalBytesWithKey(ctx, cacheKey{hash: h, size: rawAvatarKeySize})
 }
 
 func lookupExtCache(extKey cacheKey, now time.Time) (extFetchResult, bool) {
@@ -1164,7 +1207,7 @@ func doExternalFetch(ctx context.Context, cleanHash string, extKey cacheKey) (an
 		}, nil
 	}
 
-	resolved := resolveExternalBytes(sharedCtx, cleanHash)
+	resolved := resolveExternalBytesWithKey(sharedCtx, extKey)
 
 	writeNow := time.Now()
 	if resolved.cacheable {
@@ -1178,7 +1221,8 @@ func doExternalFetch(ctx context.Context, cleanHash string, extKey cacheKey) (an
 	}, nil
 }
 
-func fetchExternalAvatar(ctx context.Context, cleanHash string) extFetchResult {
+func fetchExternalAvatarWithKey(ctx context.Context, extKey cacheKey) extFetchResult {
+	cleanHash := extKey.hash
 	if !cfg.GravatarEnabled {
 		debugLogPair(cleanHash, logMissLDAP)
 		debugLogPair(cleanHash, logDefault)
@@ -1187,8 +1231,6 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) extFetchResult {
 	}
 
 	now := time.Now()
-	extKey := cacheKey{hash: cleanHash, size: rawAvatarKeySize}
-
 	if out, ok := lookupExtCache(extKey, now); ok {
 		debugLogPair(cleanHash, logCached)
 
@@ -1211,6 +1253,10 @@ func fetchExternalAvatar(ctx context.Context, cleanHash string) extFetchResult {
 	case <-ctx.Done():
 		return extFetchResult{av: avatar{Image: defaultAvatar}, isDefault: true, transient: true}
 	}
+}
+
+func fetchExternalAvatar(ctx context.Context, cleanHash string) extFetchResult {
+	return fetchExternalAvatarWithKey(ctx, cacheKey{hash: cleanHash, size: rawAvatarKeySize})
 }
 
 func getAvatar(ctx context.Context, cleanHash string) extFetchResult {
@@ -1333,7 +1379,7 @@ func classifyAvatarQueryKey(key string) avatarQueryParamKind {
 		return queryParamForceDefault
 	case "r", "rating":
 		return queryParamRating
-	case "initials":
+	case defaultParamInitials:
 		return queryParamInitials
 	case "name":
 		return queryParamName
@@ -1628,6 +1674,90 @@ func canonicalNativeDefault(raw string) string {
 	}
 }
 
+func canonicalProxyGravatarGenerator(raw string) string {
+	switch strings.ToLower(raw) {
+	case defaultParamMonsterID:
+		return defaultParamMonsterID
+	case defaultParamWavatar:
+		return defaultParamWavatar
+	case defaultParamRetro:
+		return defaultParamRetro
+	case defaultParamRobohash:
+		return defaultParamRobohash
+	case defaultParamInitials:
+		return defaultParamInitials
+	case defaultParamColor:
+		return defaultParamColor
+	default:
+		return ""
+	}
+}
+
+func proxyGeneratorCacheKey(hash, gen string, size int, query avatarQueryParams) cacheKey {
+	key := cacheKey{
+		hash:         hash,
+		size:         size,
+		defaultParam: gen,
+	}
+	if gen == defaultParamInitials {
+		key.initials = query.initials
+		key.name = query.name
+	}
+
+	return key
+}
+
+func canProxyGenerator(gen, hash string, transient bool) bool {
+	return gen != "" && cfg.GravatarEnabled && !transient && hash != defaultCacheHash
+}
+
+func renderDefaultAvatar(ctx context.Context, size int) (cacheItem, error) {
+	key := cacheKey{hash: defaultCacheHash, size: size}
+
+	return renderAndCache(ctx, key, avatar{Image: defaultAvatar})
+}
+
+func renderProxyOrDefaultAvatar(
+	ctx context.Context,
+	hash string,
+	query avatarQueryParams,
+	transient bool,
+) (cacheItem, error) {
+	gen := canonicalProxyGravatarGenerator(query.defaultParam)
+	if !canProxyGenerator(gen, hash, transient) {
+		return renderDefaultAvatar(ctx, query.size)
+	}
+
+	renderKey := proxyGeneratorCacheKey(hash, gen, query.size, query)
+	if cached, ok := renderCache.get(renderKey, time.Now()); ok {
+		metrics.renderCacheHits.Add(1)
+
+		return cached, nil
+	}
+
+	metrics.renderCacheMisses.Add(1)
+
+	extKey := proxyGeneratorCacheKey(hash, gen, rawAvatarKeySize, query)
+	res := fetchExternalAvatarWithKey(ctx, extKey)
+	if res.isDefault {
+		return renderDefaultAvatar(ctx, query.size)
+	}
+
+	item, err := renderAndCache(ctx, renderKey, res.av)
+	if err != nil {
+		if errors.Is(err, errRenderBusy) {
+			return cacheItem{}, err
+		}
+
+		extCache.delete(extKey)
+		currentLogger().Error("failed to render proxied generator avatar", logKeyError, err)
+
+		return renderDefaultAvatar(ctx, query.size)
+	}
+
+	return item, nil
+}
+
 func renderDefaultOrNotFound(
 	ctx context.Context,
 	hash string,
@@ -1645,10 +1775,10 @@ func renderDefaultOrNotFound(
 		return renderBlankAvatar(ctx, query.size)
 	case defaultParamIdenticon:
 		return renderIdenticonAvatar(ctx, hash, query.size)
+	case defaultParamMP:
+		return renderDefaultAvatar(ctx, query.size)
 	default:
-		key := cacheKey{hash: defaultCacheHash, size: query.size}
-
-		return renderAndCache(ctx, key, avatar{Image: defaultAvatar})
+		return renderProxyOrDefaultAvatar(ctx, hash, query, transient)
 	}
 }
 

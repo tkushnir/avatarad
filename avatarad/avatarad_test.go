@@ -4452,3 +4452,351 @@ func TestAvatarHandlerDefaultMysteryPersonGravatar(t *testing.T) {
 		t.Errorf("Expected real Gravatar avatar for found hash, code=%d hits=%d", wFound.Code, hits.Load())
 	}
 }
+
+func TestCanonicalProxyGravatarGenerator(t *testing.T) {
+	genCases := []struct {
+		raw  string
+		want string
+	}{
+		{defaultParamMonsterID, defaultParamMonsterID},
+		{"WAVATAR", defaultParamWavatar},
+		{"Retro", defaultParamRetro},
+		{defaultParamRobohash, defaultParamRobohash},
+		{"INITIALS", defaultParamInitials},
+		{defaultParamColor, defaultParamColor},
+		{"", ""},
+		{defaultParam404, ""},
+		{defaultParamBlank, ""},
+		{defaultParamIdenticon, ""},
+		{defaultParamMP, ""},
+		{defaultParamMM, ""},
+		{"https://example.com/a.png", ""},
+		{"unknown-gen", ""},
+	}
+
+	for _, tc := range genCases {
+		if got := canonicalProxyGravatarGenerator(tc.raw); got != tc.want {
+			t.Errorf("canonicalProxyGravatarGenerator(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestBuildGravatarRequestURL(t *testing.T) {
+	const (
+		baseURL  = "https://gravatar.example/avatar"
+		safeHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		ruEsc    = "%D0%98%D0%B2%D0%B0%D0%BD+%D0%98%D0%B2%D0%B0%D0%BD%D0%BE%D0%B2"
+	)
+
+	urlCases := []struct {
+		key  cacheKey
+		want string
+	}{
+		{
+			cacheKey{hash: safeHash, size: rawAvatarKeySize},
+			baseURL + "/" + safeHash + "?s=490&d=404",
+		},
+		{
+			cacheKey{
+				hash:         safeHash,
+				size:         rawAvatarKeySize,
+				defaultParam: defaultParamRobohash,
+				name:         "Ignored",
+			},
+			baseURL + "/" + safeHash + "?s=490&d=robohash&f=y",
+		},
+		{
+			cacheKey{hash: safeHash, size: rawAvatarKeySize, defaultParam: defaultParamInitials},
+			baseURL + "/" + safeHash + "?s=490&d=initials&f=y",
+		},
+		{
+			cacheKey{
+				hash:         safeHash,
+				size:         rawAvatarKeySize,
+				defaultParam: defaultParamInitials,
+				initials:     "A&B",
+				name:         "Иван Иванов",
+			},
+			baseURL + "/" + safeHash + "?s=490&d=initials&f=y&initials=A%26B&name=" + ruEsc,
+		},
+	}
+
+	for _, tc := range urlCases {
+		if got := buildGravatarRequestURL(baseURL, safeHash, tc.key); got != tc.want {
+			t.Errorf("buildGravatarRequestURL(%+v) = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}
+
+func TestAvatarHandlerProxyGravatarGenerators(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		missingHash  = "12121212121212121212121212121212"
+		size48       = 48
+	)
+
+	jpgBytes := makeSmallTestJPEG(t)
+	var mu sync.Mutex
+	seenQueries := make(map[string]int)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenQueries[r.URL.RawQuery]++
+		mu.Unlock()
+		if r.URL.Query().Get("d") == defaultParam404 {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+
+		w.Header().Set(contentType, mimeJpeg)
+		_, _ = w.Write(jpgBytes)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	gens := []string{defaultParamMonsterID, defaultParamWavatar, defaultParamRetro, "ROBOHASH", defaultParamColor}
+	for _, rawGen := range gens {
+		w := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d="+rawGen+"&s=48")
+		if w.Code != http.StatusOK || w.Header().Get(contentType) != mimeJpeg {
+			t.Fatalf("d=%s: code=%d ct=%q, want 200 %q",
+				rawGen, w.Code, w.Header().Get(contentType), mimeJpeg)
+		}
+	}
+
+	wCached := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=robohash&s=48")
+	wResized := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=robohash&s=64")
+	if wCached.Header().Get(contentType) != mimeJpeg || wResized.Header().Get(contentType) != mimeJpeg {
+		t.Fatalf("expected cached/resized robohash JPEG responses")
+	}
+
+	mu.Lock()
+	roboHits := seenQueries["s=490&d=robohash&f=y"]
+	d404Hits := seenQueries["s=490&d=404"]
+	mu.Unlock()
+	if roboHits != 1 || d404Hits != 1 {
+		t.Errorf("expected 1 robohash and 1 d=404 hit, got %d and %d", roboHits, d404Hits)
+	}
+
+	roboRenderKey := cacheKey{hash: missingHash, size: size48, defaultParam: defaultParamRobohash}
+	if _, ok := renderCache.get(roboRenderKey, time.Now()); !ok {
+		t.Errorf("expected robohash renderCache entry %+v", roboRenderKey)
+	}
+}
+
+func TestAvatarHandlerProxyGravatarInitialsAndName(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		targetHash   = "13131313131313131313131313131313"
+		size48       = 48
+		wantTotal    = 3
+		qAB          = "?d=initials&initials=AB&name=Alice+Bob&f=y&s=48"
+		qRU          = "?d=initials&name=%D0%98%D0%B2%D0%B0%D0%BD+%D0%98%D0%B2%D0%B0%D0%BD%D0%BE%D0%B2&f=y&s=48"
+		qRetro       = "?d=retro&initials=IGN&name=Ignored&f=y&s=48"
+	)
+
+	jpgBytes := makeSmallTestJPEG(t)
+	pngBytes := makeSmallTestPNG(t)
+	var mu sync.Mutex
+	var queries []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.RawQuery)
+		mu.Unlock()
+		if r.URL.Query().Get("name") == "Иван Иванов" {
+			w.Header().Set(contentType, mimePng)
+			_, _ = w.Write(pngBytes)
+
+			return
+		}
+
+		w.Header().Set(contentType, mimeJpeg)
+		_, _ = w.Write(jpgBytes)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	wAB := doAvatarRequest(http.MethodGet, avatarPrefix+targetHash+qAB)
+	wRU := doAvatarRequest(http.MethodGet, avatarPrefix+targetHash+qRU)
+	wRetro := doAvatarRequest(http.MethodGet, avatarPrefix+targetHash+qRetro)
+	_ = doAvatarRequest(http.MethodGet, avatarPrefix+targetHash+qAB)
+
+	if wAB.Header().Get(contentType) != mimeJpeg || wRU.Header().Get(contentType) != mimePng ||
+		wRetro.Header().Get(contentType) != mimeJpeg {
+		t.Fatalf("unexpected content types: ab=%q ru=%q retro=%q",
+			wAB.Header().Get(contentType), wRU.Header().Get(contentType), wRetro.Header().Get(contentType))
+	}
+
+	mu.Lock()
+	gotQueries := append([]string(nil), queries...)
+	mu.Unlock()
+	if len(gotQueries) != wantTotal || gotQueries[0] != "s=490&d=initials&f=y&initials=AB&name=Alice+Bob" ||
+		gotQueries[2] != "s=490&d=retro&f=y" {
+		t.Fatalf("unexpected forwarded queries: %v", gotQueries)
+	}
+
+	initKey := cacheKey{
+		hash: targetHash, size: size48, defaultParam: defaultParamInitials, initials: "AB", name: "Alice Bob",
+	}
+	if _, ok := renderCache.get(initKey, time.Now()); !ok {
+		t.Errorf("expected initials renderCache entry %+v", initKey)
+	}
+}
+
+func TestAvatarHandlerProxyGravatarPrecedence(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		ldapHash     = "14141414141414141414141414141414"
+		gravHash     = "15151515151515151515151515151515"
+	)
+
+	jpgBytes := makeSmallTestJPEG(t)
+	pngBytes := makeSmallTestPNG(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/"+gravHash && r.URL.Query().Get("d") == defaultParam404 {
+			w.Header().Set(contentType, mimePng)
+			_, _ = w.Write(pngBytes)
+
+			return
+		}
+
+		w.Header().Set(contentType, mimeJpeg)
+		_, _ = w.Write(jpgBytes)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+	now := time.Now()
+	ldapCache.Store(&ldapSnapshot{
+		entries:   map[string]avatar{ldapHash: {Image: pngBytes, LastUpdate: now}},
+		updatedAt: now,
+	})
+
+	wLDAP := doAvatarRequest(http.MethodGet, avatarPrefix+ldapHash+"?d=robohash&s=48")
+	if wLDAP.Header().Get(contentType) != mimePng || hits.Load() != 0 {
+		t.Fatalf("LDAP user without f=y: ct=%q hits=%d, want %q and 0",
+			wLDAP.Header().Get(contentType), hits.Load(), mimePng)
+	}
+
+	wForced := doAvatarRequest(http.MethodGet, avatarPrefix+ldapHash+"?d=robohash&f=y&s=48")
+	if wForced.Header().Get(contentType) != mimeJpeg || hits.Load() != 1 {
+		t.Fatalf("LDAP user with f=y: ct=%q hits=%d, want %q and 1",
+			wForced.Header().Get(contentType), hits.Load(), mimeJpeg)
+	}
+
+	wRealGrav := doAvatarRequest(http.MethodGet, avatarPrefix+gravHash+"?d=wavatar&s=48")
+	if wRealGrav.Header().Get(contentType) != mimePng {
+		t.Errorf("Gravatar user without f=y should return real PNG, got %q",
+			wRealGrav.Header().Get(contentType))
+	}
+}
+
+func TestAvatarHandlerProxyGravatarDisabledAndFallback(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		missingHash  = "16161616161616161616161616161616"
+	)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	wInv := doAvatarRequest(http.MethodGet, avatarPrefix+"bad-hash?d=robohash&s=48")
+	wUnk := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=https://example.com/x.png&f=y&s=48")
+	if wInv.Header().Get(contentType) != mimePng || wUnk.Header().Get(contentType) != mimePng || hits.Load() != 0 {
+		t.Errorf("invalid hash or non-allowlisted d must fallback locally: hits=%d", hits.Load())
+	}
+
+	cfg.GravatarEnabled = false
+	wOff := doAvatarRequest(http.MethodGet, avatarPrefix+missingHash+"?d=monsterid&f=y&s=48")
+	if wOff.Header().Get(contentType) != mimePng || hits.Load() != 0 {
+		t.Errorf("GRAVATAR_ENABLED=false must fallback locally: ct=%q hits=%d",
+			wOff.Header().Get(contentType), hits.Load())
+	}
+}
+
+func TestAvatarHandlerProxyGravatarUpstreamAndCorruptFallback(t *testing.T) {
+	const (
+		avatarPrefix = "/avatar/"
+		targetHash   = "17171717171717171717171717171717"
+		corruptHash  = "18181818181818181818181818181818"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	setupGravatarMockTest(t, srv.URL, defaultGravatarRPS)
+
+	wErr := doAvatarRequest(http.MethodGet, avatarPrefix+targetHash+"?d=retro&f=y&s=48")
+	if wErr.Code != http.StatusOK || wErr.Header().Get(contentType) != mimePng {
+		t.Errorf("transient upstream error must fallback to default.png, got code=%d ct=%q",
+			wErr.Code, wErr.Header().Get(contentType))
+	}
+
+	corruptKey := cacheKey{hash: corruptHash, size: rawAvatarKeySize, defaultParam: defaultParamRetro}
+	now := time.Now()
+	extCache.set(corruptKey, cacheItem{
+		data:      []byte("corrupt-cached-generator"),
+		updatedAt: now,
+		expiresAt: now.Add(time.Minute),
+	})
+
+	wCorrupt := doAvatarRequest(http.MethodGet, avatarPrefix+corruptHash+"?d=retro&f=y&s=48")
+	if wCorrupt.Code != http.StatusOK || wCorrupt.Header().Get(contentType) != mimePng {
+		t.Errorf("corrupt cached generator must fallback to default.png, got code=%d ct=%q",
+			wCorrupt.Code, wCorrupt.Header().Get(contentType))
+	}
+
+	if _, stillCached := extCache.get(corruptKey, time.Now()); stillCached {
+		t.Errorf("expected corrupt extCache generator entry to be evicted")
+	}
+}
+
+func TestRenderProxyOrDefaultAvatarBusy(t *testing.T) {
+	const (
+		targetHash = "19191919191919191919191919191919"
+		size48     = 48
+	)
+
+	setupGravatarMockTest(t, "https://gravatar.example/avatar", defaultGravatarRPS)
+
+	now := time.Now()
+	extKey := cacheKey{hash: targetHash, size: rawAvatarKeySize, defaultParam: defaultParamRetro}
+	extCache.set(extKey, cacheItem{
+		data:      makeSmallTestJPEG(t),
+		updatedAt: now,
+		expiresAt: now.Add(time.Minute),
+	})
+
+	for range maxConcurrentRenders {
+		renderSem <- struct{}{}
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, busyErr := renderProxyOrDefaultAvatar(
+		canceledCtx,
+		targetHash,
+		avatarQueryParams{size: size48, defaultParam: defaultParamRetro},
+		false,
+	)
+	for range maxConcurrentRenders {
+		<-renderSem
+	}
+
+	if !errors.Is(busyErr, errRenderBusy) {
+		t.Errorf("expected errRenderBusy from renderProxyOrDefaultAvatar, got %v", busyErr)
+	}
+}
