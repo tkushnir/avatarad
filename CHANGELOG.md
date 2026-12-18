@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-18
+
+This interim release is published specifically to address Go standard library vulnerabilities present in Go `1.27.4` builds (upgraded to Go `1.27.5`), and also includes the backwards-compatible Gravatar improvements already merged into `main`.
 
 ### Added
 - Support for Gravatar query parameters `d=404`/`default=404` (returns `404 Not Found` when no avatar is found) and `f=y`/`forcedefault=y` (forces default behavior without LDAP or Gravatar lookup).

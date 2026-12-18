@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24 AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG CI_COMMIT_TAG=""
-ARG PRG_VERSION="1.0.0"
+ARG PRG_VERSION="1.1.0"
 ARG CI_PIPELINE_NUMBER=""
 
 WORKDIR /src
@@ -24,7 +24,7 @@ RUN if [ -n "$CI_COMMIT_TAG" ]; then \
 
 FROM alpine:3.25.0
 
-ARG PRG_VERSION="1.0.0"
+ARG PRG_VERSION="1.1.0"
 
 LABEL org.opencontainers.image.title="avatarad" \
 	org.opencontainers.image.description="Gravatar-like LDAP avatar proxy service" \
