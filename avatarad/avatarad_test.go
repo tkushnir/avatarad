@@ -921,7 +921,7 @@ func TestHeadAndMethodNotAllowed(t *testing.T) {
 	wHead := httptest.NewRecorder()
 	rHead := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/avatar/"+testHash, nil)
 	avatarHandler(wHead, rHead)
-	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 || wHead.Header().Get("Content-Length") == "" {
+	if wHead.Code != http.StatusOK || wHead.Body.Len() != 0 || wHead.Header().Get(contentLengthHeader) == "" {
 		t.Errorf("Unexpected HEAD response: code=%d len=%d", wHead.Code, wHead.Body.Len())
 	}
 }
@@ -2405,7 +2405,7 @@ func TestFetchGravatarFailureModes(t *testing.T) {
 			_, _ = io.WriteString(w, "corrupt-image-bytes")
 		case "/" + truncHash:
 			w.Header().Set(contentType, mimePng)
-			w.Header().Set("Content-Length", "64")
+			w.Header().Set(contentLengthHeader, "64")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "part")
 			rc := http.NewResponseController(w)
@@ -2568,7 +2568,7 @@ func TestGravatarTransportAndEarlyHeaderAbort(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAccept.Store(r.Header.Get("Accept"))
 		w.Header().Set(contentType, mimeJpeg)
-		w.Header().Set("Content-Length", hugeSize)
+		w.Header().Set(contentLengthHeader, hugeSize)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()

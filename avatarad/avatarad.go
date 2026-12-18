@@ -142,6 +142,7 @@ const (
 	asciiTableSize           = 256
 	avatarCacheControl       = "public, max-age=1800"
 	cacheControlHeader       = "Cache-Control"
+	contentLengthHeader      = "Content-Length"
 	contentType              = "Content-Type"
 	contentTypeOptionsHeader = "X-Content-Type-Options"
 	contentTypeOptionsValue  = "nosniff"
@@ -757,7 +758,7 @@ func healthzHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set(contentType, plainTextContentType)
-	w.Header().Set("Content-Length", healthzBodyLen)
+	w.Header().Set(contentLengthHeader, healthzBodyLen)
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 
@@ -796,7 +797,7 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set(contentType, plainTextContentType)
 	if !isLDAPSnapshotReady(time.Now()) {
-		w.Header().Set("Content-Length", notReadyBodyLen)
+		w.Header().Set(contentLengthHeader, notReadyBodyLen)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if r.Method == http.MethodHead {
 			return
@@ -809,7 +810,7 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Length", healthzBodyLen)
+	w.Header().Set(contentLengthHeader, healthzBodyLen)
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 
@@ -1876,7 +1877,7 @@ func avatarHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set(contentType, res.item.contentType)
-	w.Header().Set("Content-Length", res.item.contentLen)
+	w.Header().Set(contentLengthHeader, res.item.contentLen)
 
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)

@@ -108,7 +108,7 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 
 	body := formatPrometheusMetrics()
 	w.Header().Set(contentType, metricsContentType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set(contentLengthHeader, strconv.Itoa(len(body)))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 
