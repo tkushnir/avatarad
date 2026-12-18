@@ -111,7 +111,7 @@ metrics (opt-in Prometheus text exposition format, enabled via `METRICS_ENDPOINT
 version:
 ```
 # curl -fsS http://192.168.1.1:8080/version
-{"version":"1.0.0"}
+{"version":"1.1.0"}
 ```
 
 ## available options
